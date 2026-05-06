@@ -1,0 +1,42 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+.Python
+*.egg-info/
+dist/
+build/
+.eggs/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Jupyter notebooks
+*.ipynb
+.ipynb_checkpoints/
+
+# Data, cache, and outputs (large files — deposit in data repository)
+cache/
+data/
+outputs/
+figs/
+Zambezi_outputs_v*/
+Zambezi_figures_v*/
+*.npz
+*.nc
+*.gpkg
+*.tif
+*.geojson
+*.csv
+
+# OS
+.DS_Store
+Thumbs.db
+
+# IDEs
+.vscode/
+.idea/
+*.code-workspace
