@@ -131,13 +131,17 @@ def _physical_width_from_inflections(
     search_nsigma=3.0,
     smooth_alpha=0.2,
     min_points=9,
-    fallback_f=0.15,
+    fallback_f=0.10,
 ):
     """
     Estimate physical width from second-derivative inflection points.
 
-    Search is restricted to [centre - search_nsigma*sigma, centre + ...]
-    and inflections are chosen closest to centre ± sigma.
+    Primary method: second-derivative (inflection-point) width, with
+    inflections chosen closest to centre ± sigma.
+    Fallback method: Full Width at Tenth Maximum (FWTM), computed as the
+    distance between the two crossings of level = baseline + 0.1 * amplitude
+    (i.e. fallback_f = 0.10).  For a pure Gaussian, FWTM = 4.292 * sigma.
+    Search is restricted to [centre - search_nsigma*sigma, centre + ...].
     """
     x = np.asarray(x, dtype=float)
     y = np.asarray(y, dtype=float)
@@ -165,7 +169,7 @@ def _physical_width_from_inflections(
             if np.isfinite(xl) and np.isfinite(xr) and xr > xl:
                 out["physical_width_m"] = float(xr - xl)
                 out["width_asymmetry_m"] = float(0.5 * (xl + xr) - centre_m)
-                out["physical_width_method"] = "THRESHOLD_FALLBACK"
+                out["physical_width_method"] = "FWTM_FALLBACK"
         return out
 
     xw = x[in_win]
@@ -189,7 +193,7 @@ def _physical_width_from_inflections(
             if np.isfinite(xl) and np.isfinite(xr) and xr > xl:
                 out["physical_width_m"] = float(xr - xl)
                 out["width_asymmetry_m"] = float(0.5 * (xl + xr) - centre_m)
-                out["physical_width_method"] = "THRESHOLD_FALLBACK"
+                out["physical_width_method"] = "FWTM_FALLBACK"
         return out
 
     ys = savgol_filter(yw, window_length=w, polyorder=2, mode="interp")
@@ -218,7 +222,7 @@ def _physical_width_from_inflections(
             if np.isfinite(xl) and np.isfinite(xr) and xr > xl:
                 out["physical_width_m"] = float(xr - xl)
                 out["width_asymmetry_m"] = float(0.5 * (xl + xr) - centre_m)
-                out["physical_width_method"] = "THRESHOLD_FALLBACK"
+                out["physical_width_method"] = "FWTM_FALLBACK"
         return out
 
     out["physical_width_m"] = float(x_right - x_left)
@@ -306,19 +310,89 @@ def _sigma_resolution_thresholds(
     """
     Build fit and classification sigma thresholds from effective support.
 
-        Thresholds are based on effective along-transect independent spacing,
-        combining:
-            - observed sampling step (`dx`)
-            - angle-adjusted pixel crossing spacing
-            - optional PSF support term
+    Thresholds are based on effective along-transect independent spacing,
+    combining:
+        - observed sampling step (`dx`)
+        - angle-adjusted pixel crossing spacing
+        - optional PSF support term
 
-        The returned sigma thresholds map FWHM sample-count rules into metres:
-            sigma = (n_samples * dx_eff) / 2.355
+    The returned width thresholds are derived from minimum effective FWHM
+    sample counts and dx_eff via:
+        channel_width = (n_samples * dx_eff) / 2.355
 
-    - sigma_opt_lb_m: numerical lower bound for optimization
-    - sigma_resolve_low_m: below this width is treated as unresolved
-    - sigma_highqual_min_m: minimum sigma for HIGH-quality classification
-    - dx_eff: effective independent spacing along transect
+    Notation used in this docstring
+    --------------------------------
+    W_fit     : fitted channel width (FWHM = 2.355 * sigma_m from the fit)
+    W_low     : minimum width for any position to be reported
+                (sigma_resolve_low_m * 2.355); n=1 FWHM sample count
+    W_HQ      : minimum width required for HIGH-quality classification
+                (sigma_highqual_min_m * 2.355); n=2 FWHM sample count
+    W_max     : user-supplied maximum channel width (max_sigma_m * 2.355)
+    W_typical : user-supplied typical channel width
+                (typical_channel_sigma * 2.355); used only for LOW_WIDE
+    noise_std : std of fit residuals, used for SNR
+
+    Returns
+    -------
+    sigma_opt_lb_m      : float
+        Numerical lower bound for the curve_fit width parameter.
+    sigma_resolve_low_m : float
+        Below this width the channel is unresolved (W_low / 2.355).
+    sigma_highqual_min_m : float
+        Minimum width for HIGH-quality classification (W_HQ / 2.355).
+    dx_eff              : float
+        Effective independent spacing along the transect (m).
+
+    Quality-flag contract
+    ---------------------
+    Fitted profiles are assigned one of three mutually exclusive flags:
+
+    HIGH
+        Requires *all* of:
+            R²    ≥ min_r2          [user-supplied]
+            A     ≥ min_amplitude   [user-supplied]
+            SNR   = A / noise_std ≥ 2.0
+            W_HQ  ≤ W_fit ≤ W_max  [W_HQ computed; W_max user-supplied]
+
+    LOW  (flag_reason records the specific cause)
+        Any single HIGH condition failing gives LOW:
+
+        LOW_UNRESOLVED  W_fit < W_low.
+            Channel narrower than one-pixel FWHM; position is retained and
+            enters migration regression at 3× median positional-uncertainty
+            down-weighting rather than being excluded.
+
+        LOW_RESOLUTION  W_low ≤ W_fit < W_HQ.
+            Channel marginally resolved (between one and two effective FWHM
+            samples) but below the HIGH width gate.
+
+        LOW_AMP         A < min_amplitude [user-supplied].
+
+        LOW_R2          R² < min_r2 [user-supplied].
+
+        LOW_SNR         SNR < 2.0.
+
+        LOW_WIDE        W_fit > 1.5 × W_typical [user-supplied].
+            Post-classification override applied when typical_channel_sigma
+            is provided.  Anomalously wide fit suggestive of off-channel
+            lock-on.
+
+        LOW_SIGMA       W_fit > W_max [user-supplied].  Defensive guard;
+                        effectively unreachable because curve_fit bounds
+                        already cap W_fit to W_max.
+
+        CONTINUITY      Centre pinned to prev_centre_m after search-window
+                        drift; quality metrics are NaN.
+
+    FAILED  (three mutually exclusive causes)
+        FLAT_SIGNAL         Pre-fit guard: profile IQR < 0.5 × min_amplitude
+                            [user-supplied].  Rejects profiles lacking
+                            detectable spectral contrast before any fitting.
+
+        CONVERGENCE_FAILED  scipy curve_fit did not converge (RuntimeError).
+
+        BOUNDS_VIOLATION    Initial parameters fell outside adaptive bounds
+                            (e.g. near-flat profile that survived FLAT_SIGNAL).
     """
     dx_obs = float(dx) if np.isfinite(dx) and dx > 0 else float(pixel_size)
     dx_grid = _effective_grid_spacing(pixel_size, transect_angle_deg)
@@ -569,7 +643,7 @@ def fit_channel_transect(
     physical_width_search_nsigma=3.0,
     physical_width_smooth_alpha=0.2,
     physical_width_min_points=9,
-    physical_width_fallback_f=0.15,
+    physical_width_fallback_f=0.10,
     return_secondary_params=True,
 ):
     """
@@ -613,8 +687,11 @@ def fit_channel_transect(
                           used by Savitzky-Golay before differentiation
     physical_width_min_points : minimum points in the sigma-window
                           required to attempt inflection width
-    physical_width_fallback_f : fallback threshold level (fraction of
-                          amplitude above baseline) if inflections fail
+    physical_width_fallback_f : fallback threshold level as a fraction of
+                          amplitude above baseline, used when inflection
+                          detection fails.  Default 0.10 = FWTM level
+                          (Full Width at Tenth Maximum; for a pure Gaussian,
+                          FWTM = 4.292 * sigma)
 
     Returns
     -------
@@ -626,7 +703,7 @@ def fit_channel_transect(
         width_m             FWHM = 2.355 * sigma (m)
         physical_width_m    inflection-derived physical width (m)
         width_asymmetry_m   physical-midpoint offset from Gaussian centre (m)
-        physical_width_method INFLECTION | THRESHOLD_FALLBACK | FAILED
+        physical_width_method INFLECTION | FWTM_FALLBACK | FAILED
         baseline            background index level
         r2                  R2 of winning model; NaN when centre is pinned
         bic                 BIC of winning model
@@ -964,9 +1041,11 @@ def fit_channel_transect(
         cen_std = np.nan
     else:
         if not np.isfinite(cen_std):
-            cen_std = _uncertainty_analytical(sig, amp, r2, canopy_frac, dx)
+            # Use dx_eff (angle- and PSF-corrected spacing) for consistency
+            # with the resolution threshold gates in _sigma_resolution_thresholds.
+            cen_std = _uncertainty_analytical(sig, amp, r2, canopy_frac, dx_eff)
         if np.isfinite(cen_std):
-            cen_std = float(max(cen_std, pixel_size / 2.0))
+            cen_std = float(cen_std)
 
     # ------------------------------------------------------------------
     # 14.  Populate result
@@ -1264,155 +1343,76 @@ def interpolate_gaps(centroid_series, flag_series):
 # ====================================================================
 
 def compute_migration_rate(years, centre_m, centre_m_std=None,
-                           channel_width_m=None,
-                           max_jump_factor=1.5,
-                           max_jump_rate_m_yr=None,
-                           robust_jump_k=2.0,
-                           robust_jump_min_steps=6,
                            pixel_size=30.0, min_high_fraction=0.4):
     """
-    Weighted ordinary least-squares regression of centre_m on year.
+    Pure weighted OLS regression of centre_m on year, plus MK/Theil-Sen.
 
-    Same-channel filter
-    -------------------
-    If channel_width_m is supplied, any year-on-year position jump exceeding
-    max_jump_factor × channel_width_m is treated as a non-migration event
-    (avulsion or tracking error) and excluded from the regression. The goal
-    is to track LATERAL MIGRATION of the same channel, not sudden relocations.
-
-    Rationale: a real migrating channel moves continuously at rates typically
-    << its own width per year. A jump of 3× channel width in a single year
-    almost certainly represents either (a) an avulsion to a new channel, or
-    (b) the Gaussian locking onto a different water body. Neither belongs in
-    a migration rate estimate.
+    Expects a pre-cleaned centre_m series (NaN where position or step-rate
+    outliers were detected by ``clean_centre_series``).  All outlier removal
+    is performed upstream; this function is a pure estimator.
 
     Weights
     -------
-    1 / sigma^2 from centre_m_std. CONTINUITY observations (NaN std) receive
-    weight based on 3× median std — included but down-weighted.
+    Each observation is weighted by 1 / centre_m_std².  Observations with
+    smaller Gaussian-fit positional uncertainty therefore exert more influence
+    on the slope.  CONTINUITY observations (centre_m_std = NaN, because the
+    centre was pinned to the previous time step rather than fitted) are
+    assigned a std of 3 × median(centre_m_std of finite observations), giving
+    them roughly 1/9 the weight of a typical HIGH observation.  They are
+    included to contribute temporal coverage but cannot dominate the estimate.
 
     Parameters
     ----------
     years             : array of years (int or float)
-    centre_m          : array of lateral positions (m)
+    centre_m          : array of lateral positions (m); NaN = excluded
     centre_m_std      : array of 1-sigma uncertainties (m); NaN for pinned obs
-    channel_width_m   : scalar or array of FWHM channel widths (m).
-                        If scalar, same threshold applied to all years.
-                        If array, per-year threshold used (median over 5
-                        preceding years recommended for stability).
-    max_jump_factor   : maximum allowed year-on-year jump as multiple of
-                        channel_width_m. Default 1.5.
-                        Rule of thumb: most meandering rivers migrate <0.5×
-                        their width per year; 1.5× leaves generous margin.
-    max_jump_rate_m_yr: optional absolute cap on allowed migration rate
-                        between adjacent observations (m/yr). If set, this
-                        acts as an additional hard safety bound.
-    robust_jump_k     : robust outlier multiplier for data-driven same-channel
-                        continuity filtering. A step is rejected if its
-                        per-year rate departs from the transect's robust
-                        median step-rate by more than robust_jump_k × MAD.
-    robust_jump_min_steps : minimum number of finite adjacent step rates
-                        needed to estimate robust continuity statistics.
-    pixel_size        : nominal pixel size (m)
-    min_high_fraction : minimum fraction of valid obs required
+    pixel_size        : nominal pixel size (m); used to bound weights
+    min_high_fraction : minimum fraction of valid obs required for regression
 
     Returns
     -------
-    dict: rate_m_yr, rate_std, r2, p_value, n_obs,
-          net_displacement_ols_m, n_jumps_excluded
+    dict
+        rate_m_yr              : OLS slope (m/yr)
+        rate_std               : OLS standard error (m/yr)
+        r2                     : weighted OLS R²
+        p_value                : two-sided t-test p for OLS slope
+        n_obs                  : number of valid (non-NaN) observations used
+        net_displacement_ols_m : slope × (last_year − first_year) in metres
+        mk_tau                 : Kendall's τ
+        mk_p_value             : Mann-Kendall two-sided p-value
+        mk_slope_m_yr          : Theil-Sen slope (m/yr)
     """
     years    = np.asarray(years,    dtype=float)
     centre_m = np.asarray(centre_m, dtype=float)
-
-    # ── Same-channel filter ───────────────────────────────────────────────────
-    # Mask out position jumps that are too large to represent migration of the
-    # SAME channel. This is distinct from avulsion detection: we do not label
-    # the event, we simply exclude the observations on either side of the jump
-    # from the migration regression so they cannot bias the rate estimate.
-    n_jumps_excluded = 0
-    use_rate_cap = (max_jump_rate_m_yr is not None
-                    and np.isfinite(max_jump_rate_m_yr)
-                    and float(max_jump_rate_m_yr) > 0)
-
-    # Data-driven continuity envelope (method-based, per transect):
-    # derive a robust central migration-step rate and spread from finite
-    # adjacent rates; then reject jumps that are statistical outliers.
-    robust_rate_cap = np.inf
-    if np.isfinite(robust_jump_k) and float(robust_jump_k) > 0:
-        dyear = np.diff(years)
-        dcentre = np.diff(centre_m)
-        ok_step = np.isfinite(dyear) & (np.abs(dyear) > 0) & np.isfinite(dcentre)
-        if int(ok_step.sum()) >= int(max(3, robust_jump_min_steps)):
-            step_rates = np.abs(dcentre[ok_step] / dyear[ok_step])
-            if len(step_rates) > 0:
-                med_rate = float(np.nanmedian(step_rates))
-                mad_rate = float(np.nanmedian(np.abs(step_rates - med_rate)))
-                robust_sigma = 1.4826 * mad_rate
-                # If MAD collapses, fall back to upper quantile to avoid
-                # zero-threshold behaviour on nearly constant series.
-                if (not np.isfinite(robust_sigma)) or robust_sigma <= 0:
-                    q95 = float(np.nanpercentile(step_rates, 95))
-                    robust_rate_cap = q95 if np.isfinite(q95) and q95 > 0 else np.inf
-                else:
-                    robust_rate_cap = med_rate + float(robust_jump_k) * robust_sigma
-
-    if channel_width_m is not None or use_rate_cap or np.isfinite(robust_rate_cap):
-        cm_filtered = centre_m.copy()
-        # Build per-year width threshold array
-        if np.isscalar(channel_width_m):
-            w_thresh = np.full(len(years), float(channel_width_m))
-        elif channel_width_m is not None:
-            w_thresh = np.asarray(channel_width_m, dtype=float)
-            if len(w_thresh) != len(years):
-                w_thresh = np.full(len(years), float(np.nanmedian(w_thresh)))
-        else:
-            w_thresh = np.full(len(years), np.inf)
-
-        threshold_w = max_jump_factor * w_thresh   # per-step width threshold (m)
-
-        for i in range(1, len(cm_filtered)):
-            if not (np.isfinite(cm_filtered[i]) and np.isfinite(cm_filtered[i-1])):
-                continue
-            dt = abs(float(years[i] - years[i - 1]))
-            if not np.isfinite(dt) or dt <= 0:
-                continue
-            jump = abs(cm_filtered[i] - cm_filtered[i-1])
-            thr_w = threshold_w[i] if np.isfinite(threshold_w[i]) else np.inf
-            thr_data = (robust_rate_cap * dt) if np.isfinite(robust_rate_cap) else np.inf
-            thr_r = (float(max_jump_rate_m_yr) * dt) if use_rate_cap else np.inf
-            thr = min(thr_w, thr_data, thr_r)
-            if jump > thr:
-                # Exclude the year AFTER the jump (the jumped-to position).
-                # The year before is retained: it is a valid channel position.
-                cm_filtered[i] = np.nan
-                n_jumps_excluded += 1
-        centre_m = cm_filtered
 
     valid = np.isfinite(centre_m) & np.isfinite(years)
     if valid.sum() < max(4, int(len(years) * min_high_fraction)):
         return dict(rate_m_yr=np.nan, rate_std=np.nan, r2=np.nan,
                     p_value=np.nan, n_obs=int(valid.sum()),
                     net_displacement_ols_m=np.nan,
-                    n_jumps_excluded=n_jumps_excluded)
+                    mk_tau=np.nan, mk_p_value=np.nan, mk_slope_m_yr=np.nan)
 
-    yr = np.array(years,    dtype=float)[valid]
-    cm = np.array(centre_m, dtype=float)[valid]
+    yr = years[valid]
+    cm = centre_m[valid]
 
     if centre_m_std is not None:
         std_ = np.array(centre_m_std, dtype=float)[valid]
-        # Exclude pinned (NaN std) observations from weighted regression
         has_weight = np.isfinite(std_) & (std_ > 0)
         if has_weight.any():
             med_std = float(np.nanmedian(std_[has_weight]))
         else:
             med_std = pixel_size
-        std_[~has_weight] = med_std * 3.0   # penalise pinned obs with 3x median weight
-        std_min = pixel_size / 2.0
+        std_[~has_weight] = med_std * 3.0   # penalise pinned obs with 3× median weight
+        # Floor at 0.1 × pixel_size (~3 m for Landsat).  Empirical positional
+        # uncertainty from the Gaussian fit is typically 3–12 m; a 15 m floor
+        # (pixel_size / 2) would clip real sub-pixel precision and inflate the
+        # reported median accuracy to the floor value.
+        std_min = pixel_size * 0.1
         std_max = max(2.0 * float(np.nanpercentile(std_, 95)), std_min + 1.0)
         std_    = np.clip(std_, std_min, std_max)
         w       = 1.0 / std_ ** 2
     else:
-        w = np.ones(valid.sum())
+        w = np.ones(len(yr))
 
     A  = np.column_stack([yr, np.ones_like(yr)])
     Aw = A * np.sqrt(w)[:, None]
@@ -1426,7 +1426,7 @@ def compute_migration_rate(years, centre_m, centre_m_std=None,
     ss_tot   = float(np.sum(w * (cm - cm_wmean) ** 2))
     r2       = float(1.0 - ss_res / ss_tot) if ss_tot > 0 else 0.0
 
-    n   = valid.sum()
+    n   = int(valid.sum())
     dof = n - 2
     mse = ss_res / dof if dof > 0 else np.nan
     Sxx = float(np.sum(w * (yr - np.average(yr, weights=w)) ** 2))
@@ -1434,21 +1434,237 @@ def compute_migration_rate(years, centre_m, centre_m_std=None,
     tst = float(slope / se) if (se and se > 0) else np.nan
     pv  = float(2 * stats.t.sf(abs(tst), dof)) if np.isfinite(tst) else np.nan
 
+    # ── Mann-Kendall + Theil-Sen (non-parametric, no normality assumption) ────
+    mk_tau, mk_p, mk_slope = np.nan, np.nan, np.nan
+    if n >= 4:
+        try:
+            tau_res  = stats.kendalltau(yr, cm)
+            mk_tau   = float(tau_res.statistic)
+            mk_p     = float(tau_res.pvalue)
+            ts_res   = stats.theilslopes(cm, yr)
+            mk_slope = float(ts_res.slope)
+        except Exception:
+            pass
+
     return dict(
         rate_m_yr              = float(slope),
         rate_std               = se,
         r2                     = r2,
         p_value                = pv,
-        n_obs                  = int(n),
-        # OLS-extrapolated net displacement = slope * (last_year - first_year).
-        # Differs from observed C(last)-C(first) in migration_kinematics.
+        n_obs                  = n,
         net_displacement_ols_m = float(slope * (yr[-1] - yr[0])),
-        n_jumps_excluded       = n_jumps_excluded,
+        mk_tau                 = mk_tau,
+        mk_p_value             = mk_p,
+        mk_slope_m_yr          = mk_slope,
     )
 
 
 # ====================================================================
-# 8.  Migration summary table
+# 8.  Pre-regression position cleaning
+# ====================================================================
+
+def clean_centre_series(
+    df_fits,
+    transect_id_col="transect_id",
+    year_col="year",
+    centre_col="centre_m",
+    flag_col="flag",
+    include_low=True,
+    pos_mad_k=3.0,
+    pos_min_obs=5,
+    step_mad_k=4.5,
+    step_min_steps=6,
+):
+    """
+    Flag and mask position outliers in a per-observation fit table before
+    migration rate regression.
+
+    Two non-overlapping screens are applied per transect, each targeting a
+    different failure mode:
+
+    1. **Position envelope** (screen 1, *spatial*) — observations whose
+       ``centre_m`` lies more than ``pos_mad_k × MAD`` from the per-transect
+       median position across the full time series.  Targets cases where the
+       tracker locked onto the wrong feature for an extended period (e.g.
+       ox-bow, secondary channel) or a persistent bias places the reported
+       centre well outside the channel's historical range.  The reference
+       median and MAD are computed from HIGH (and optionally LOW) observations,
+       making them resistant to the very outliers the screen is designed to
+       catch.
+    2. **Step-rate screen** (screen 2, *temporal*) — year-on-year position
+       changes (|Δcentre / Δyear|, m/yr) that are extreme relative to the
+       distribution of all inter-annual steps for that transect.  Targets
+       single large jumps — avulsion events or sudden tracker relocations —
+       that may occupy a position within the historical envelope (passing
+       screen 1) but arrived there via an implausibly large single-year move.
+       When a step is flagged, the *later* of the two bounding observations
+       is marked as the outlier (the earlier position is known-good).
+
+    The two screens catch complementary failure modes: a position can be within
+    the historical envelope (pass screen 1) yet reached via an implausible jump
+    (fail screen 2), or vice versa.  Running both prevents either mode from
+    distorting the OLS slope.
+
+    Both screens add explicit boolean columns rather than silently dropping
+    rows, making every cleaning decision auditable.  The combined clean centre
+    is stored as ``centre_m_clean`` (NaN wherever either flag is True), which
+    is the column passed to ``compute_migration_rate`` by ``build_migration_table``.
+
+    Parameters
+    ----------
+    df_fits         : pd.DataFrame
+        Long-form per-(transect, year) table from the fitting pipeline.
+    transect_id_col : str, default "transect_id"
+        Column identifying each transect.
+    year_col        : str, default "year"
+        Observation year column.
+    centre_col      : str, default "centre_m"
+        Channel-centre position (m).
+    flag_col        : str, default "flag"
+        Per-observation quality flag. Used to select reference observations
+        for the position envelope.
+    include_low     : bool, default True
+        If True, both HIGH and LOW observations contribute to the position
+        envelope reference set. If False, only HIGH observations are used.
+        LOW observations are less reliable but provide more envelope stability
+        on sparse time series.
+    pos_mad_k       : float, default 3.0
+        Half-width of the position envelope in MAD units.  3.0 ≈ ±4.5σ for
+        Gaussian data; decrease to 2.5 for tighter rejection.  Transects
+        with fewer than ``pos_min_obs`` reference observations are skipped
+        (no position screen applied).
+    pos_min_obs     : int, default 5
+        Minimum number of reference observations (HIGH or LOW) required to
+        compute a reliable position envelope.
+    step_mad_k      : float, default 4.5
+        Outlier multiplier for the step-rate screen.  A step is flagged when
+        its absolute annual displacement rate exceeds
+        ``median_step_rate + step_mad_k × 1.4826 × MAD_step_rate``.
+        The factor 1.4826 converts MAD to a consistent σ estimate for a
+        Gaussian distribution, so ``step_mad_k`` is approximately an N-sigma
+        threshold.  At 4.5 it rejects only extreme jumps while leaving
+        rapid-but-genuine migration intact; decrease toward 3.0 on highly
+        stable systems where even moderate jumps are implausible.  When the
+        MAD of step rates collapses to zero (all steps nearly identical), the
+        screen falls back to the 95th-percentile step rate as the cap.
+        Transects with fewer than ``step_min_steps`` finite steps are skipped.
+    step_min_steps  : int, default 6
+        Minimum number of finite adjacent step rates required to estimate
+        robust step-rate statistics for the step-rate screen.
+
+    Returns
+    -------
+    pd.DataFrame
+        Copy of ``df_fits`` with three added columns:
+
+        position_outlier : bool
+            True if the observation failed the position envelope screen.
+        step_outlier : bool
+            True if the observation's incoming step rate failed the
+            step-rate screen (flagged on the later of the two observations
+            bounding the outlier step).
+        centre_m_clean : float
+            ``centre_m`` value where neither flag is True, NaN otherwise.
+            This is the column passed to ``compute_migration_rate`` by
+            ``build_migration_table``.
+    """
+    df = df_fits.copy()
+    df["position_outlier"] = False
+    df["step_outlier"]     = False
+
+    for tid, grp in df.groupby(transect_id_col):
+        grp = grp.sort_values(year_col)
+        idx     = grp.index
+        centres = grp[centre_col].values.astype(float)
+        years   = grp[year_col].values.astype(float)
+
+        # ── Screen 1: position envelope ───────────────────────────────────────
+        # Reference set: HIGH (and optionally LOW) observations only.
+        # OCCLUDED/FAILED centres are unreliable (no convergent fit or
+        # canopy interference) and must not skew the envelope we intend
+        # to use as a quality benchmark.
+        if include_low:
+            ref_mask = grp[flag_col].isin(["HIGH", "LOW"])
+        else:
+            ref_mask = grp[flag_col] == "HIGH"
+
+        ref_centres = grp.loc[ref_mask, centre_col].dropna()
+
+        if len(ref_centres) >= pos_min_obs:
+            # med_c: the channel's typical lateral position over the record,
+            #        estimated robustly from the reference set.
+            # mad_c: spread of those positions; reflects genuine migration
+            #        range plus measurement noise combined.
+            med_c = float(ref_centres.median())
+            mad_c = float((ref_centres - med_c).abs().median())
+            # Skip when all reference observations share the same position
+            # (mad_c ≈ 0): zero spread gives no scale against which to
+            # judge outlier candidates — the envelope would be meaningless.
+            if mad_c >= 1e-6:
+                half    = pos_mad_k * mad_c
+                pos_out = np.isfinite(centres) & (np.abs(centres - med_c) > half)
+                df.loc[idx[pos_out], "position_outlier"] = True
+
+        # ── Screen 2: step-rate outliers ──────────────────────────────────────
+        # Divide by dyear to get m/yr so multi-year gaps and annual steps
+        # are on the same scale before computing the outlier threshold.
+        dyear   = np.diff(years)
+        dcentre = np.diff(centres)
+        # Require dyear > 0 to guard against duplicate-year rows, and both
+        # arrays finite so NaN positions (FAILED/OCCLUDED) do not produce
+        # spurious steps.
+        ok      = (np.isfinite(dyear) & (np.abs(dyear) > 0)
+                   & np.isfinite(dcentre))
+
+        if int(ok.sum()) >= step_min_steps:
+            step_rates = np.abs(dcentre[ok] / dyear[ok])
+            med_sr     = float(np.nanmedian(step_rates))
+            mad_sr     = float(np.nanmedian(np.abs(step_rates - med_sr)))
+            # 1.4826 × MAD is the bias-corrected σ equivalent for a Gaussian
+            # distribution, giving step_mad_k an approximate N-sigma meaning.
+            rob_sig    = 1.4826 * mad_sr
+
+            if np.isfinite(rob_sig) and rob_sig > 0:
+                cap = med_sr + step_mad_k * rob_sig
+            else:
+                # MAD collapsed: nearly all step rates are identical (very
+                # stable channel).  The 95th-percentile cap sits just above
+                # the typical rate and avoids masking valid observations.
+                q95 = float(np.nanpercentile(step_rates, 95))
+                cap = q95 if (np.isfinite(q95) and q95 > 0) else np.inf
+
+            step_out_flag = np.zeros(len(centres), dtype=bool)
+            # ok_diff_idx: positions in the diff arrays (0..N−2) where both
+            # dyear and dcentre are valid and the step can be evaluated.
+            ok_diff_idx   = np.where(ok)[0]
+            for diff_i in ok_diff_idx:
+                rate = abs(dcentre[diff_i] / dyear[diff_i])
+                if rate > cap:
+                    # Flag the *later* observation (diff_i + 1 in centres).
+                    # The earlier position is known-good; only the arrival
+                    # point of the implausible jump is marked as an outlier.
+                    step_out_flag[diff_i + 1] = True
+            df.loc[idx, "step_outlier"] = step_out_flag
+
+    # ── Build centre_m_clean ─────────────────────────────────────────────────
+    is_out = df["position_outlier"] | df["step_outlier"]
+    df["centre_m_clean"] = df[centre_col].copy()
+    df.loc[is_out, "centre_m_clean"] = np.nan
+
+    n_pos    = int(df["position_outlier"].sum())
+    n_step   = int(df["step_outlier"].sum())
+    n_either = int(is_out.sum())
+    n_total  = int(np.isfinite(df[centre_col]).sum())
+    print(f"clean_centre_series : {n_either} / {n_total} observations masked "
+          f"({100 * n_either / max(n_total, 1):.1f}%)")
+    print(f"  Position envelope outliers : {n_pos}")
+    print(f"  Step-rate outliers         : {n_step}")
+
+    return df
+
+
+# ====================================================================
+# 9.  Migration summary table
 # ====================================================================
 
 def build_migration_table(fit_records_df,
@@ -1458,39 +1674,100 @@ def build_migration_table(fit_records_df,
                           centre_std_col="centre_m_std",
                           flag_col="flag",
                           width_col="width_m",
-                          max_jump_factor=1.5,
-                          max_jump_rate_m_yr=None,
-                          robust_jump_k=4.5,
-                          robust_jump_min_steps=6):
+                          physical_width_col="physical_width_m",
+                          width_asymmetry_col="width_asymmetry_m",
+                          clean_kwargs=None):
     """
     Aggregate per-(transect, year) fit records into one row per transect.
 
     Returns migration rate, width trend, and associated statistics.
-    Column names are prefixed 'mig_' for migration metrics.
+    Column names are prefixed ``mig_`` for migration metrics.
+
+    Pipeline
+    --------
+    1. ``clean_centre_series`` is called once on the full ``fit_records_df``
+       to produce ``centre_m_clean`` (NaN where position-envelope or step-rate
+       outliers are detected).  Pass ``clean_kwargs`` to control thresholds.
+    2. ``compute_migration_rate`` (pure weighted OLS + MK/Theil-Sen) is called
+       per transect on ``centre_m_clean``.  No further outlier filtering
+       occurs inside the regression; all cleaning decisions are already recorded
+       in the ``position_outlier`` and ``step_outlier`` columns.
+    3. Width, physical width, and asymmetry are regressed on the **raw**
+       (uncleaned) values.  This is intentional: those quantities do not share
+       the spatial-outlier problem of ``centre_m`` — a wide or asymmetric
+       reading is physically plausible and should not be discarded by the
+       position-cleaning mask.
+
+    Parameters
+    ----------
+    fit_records_df  : pd.DataFrame
+        Long-form table with one row per (transect, year) observation.
+        Must contain at least the columns named by ``transect_id_col``,
+        ``year_col``, and ``centre_col``.
+    transect_id_col : str, default "transect_id"
+        Column that uniquely identifies each transect.
+    year_col        : str, default "year"
+        Observation year (int or float); independent variable for regression.
+    centre_col      : str, default "centre_m"
+        Fitted channel-centre position (m). Cleaned version is used for
+        the migration regression.
+    centre_std_col  : str, default "centre_m_std"
+        1-sigma positional uncertainty (m). NaN entries (pinned/continuity
+        observations) are down-weighted by 3× median std in the regression.
+        If the column is absent, unweighted OLS is used.
+    flag_col        : str, default "flag"
+        Per-observation quality flag; forwarded to ``clean_centre_series``
+        to determine the reference set for the position envelope.
+    width_col       : str, default "width_m"
+        Gaussian FWHM (width_m = 2.355 × sigma_m). Summarised as mean and
+        linear trend. If absent or fewer than 4 finite values, output
+        columns are NaN.
+    physical_width_col : str, default "physical_width_m"
+        Inflection/FWTM-based physical width. Summarised as mean and trend.
+    width_asymmetry_col : str, default "width_asymmetry_m"
+        Signed offset of the physical-width midpoint from the Gaussian
+        centre (m). Summarised as mean and trend.
+    clean_kwargs    : dict or None, default None
+        Extra keyword arguments forwarded verbatim to ``clean_centre_series``
+        (e.g. ``pos_mad_k``, ``step_mad_k``, ``pos_min_obs``).  None uses
+        all defaults.
+
+    Coordinate convention
+    ---------------------
+    All signed outputs (``mig_rate_m_yr``, ``mig_net_displacement_ols_m``,
+    ``mean_width_asymmetry_m``, ``width_asymmetry_trend_m_yr``) use the
+    **transect geometric convention**: positive = toward the transect far
+    end (i.e. increasing ``centre_m``), which is the direction of increasing
+    sample-distance as digitised in the input GeoPackage.
+
+    This is NOT equivalent to river-left or river-right migration.
     """
+    if clean_kwargs is None:
+        clean_kwargs = {}
+
+    # Step 1: clean positions once across the full table
+    df_clean = clean_centre_series(
+        fit_records_df,
+        transect_id_col=transect_id_col,
+        year_col=year_col,
+        centre_col=centre_col,
+        flag_col=flag_col,
+        **clean_kwargs,
+    )
+
     rows = []
-    for tid, grp in fit_records_df.groupby(transect_id_col):
-        grp = grp.sort_values(year_col)
-        yr  = grp[year_col].values
-        cm  = grp[centre_col].values
-        csd = grp[centre_std_col].values if centre_std_col in grp.columns else None
-        wid = grp[width_col].values      if width_col      in grp.columns else None
+    for tid, grp in df_clean.groupby(transect_id_col):
+        grp  = grp.sort_values(year_col)
+        yr   = grp[year_col].values
+        # Use cleaned centre series for regression; NaN where outliers were detected
+        cm   = grp["centre_m_clean"].values
+        csd  = grp[centre_std_col].values if centre_std_col in grp.columns else None
+        wid  = grp[width_col].values      if width_col      in grp.columns else None
+        pwid = grp[physical_width_col].values if physical_width_col in grp.columns else None
+        asym = grp[width_asymmetry_col].values if width_asymmetry_col in grp.columns else None
 
-        # Pass channel_width_m to same-channel filter so large jumps are
-        # excluded from migration regression. Use median FWHM of the
-        # transect as a stable scalar threshold.
-        med_width = float(np.nanmedian(wid)) if wid is not None else None
-
-        mig = compute_migration_rate(
-            yr,
-            cm,
-            csd,
-            channel_width_m=med_width,
-            max_jump_factor=max_jump_factor,
-            max_jump_rate_m_yr=max_jump_rate_m_yr,
-            robust_jump_k=robust_jump_k,
-            robust_jump_min_steps=robust_jump_min_steps,
-        )
+        # Step 2: pure regression on the cleaned series
+        mig = compute_migration_rate(yr, cm, csd)
 
         width_row = {}
         if wid is not None:
@@ -1506,114 +1783,148 @@ def build_migration_table(fit_records_df,
                 width_row = dict(mean_width_m=np.nan,
                                  width_trend_m_yr=np.nan, width_r2=np.nan)
 
+        phys_width_row = {}
+        if pwid is not None:
+            vpw = np.isfinite(pwid)
+            if vpw.sum() >= 4:
+                pwr = compute_migration_rate(yr, pwid)
+                phys_width_row = dict(
+                    mean_physical_width_m     = float(np.nanmean(pwid)),
+                    physical_width_trend_m_yr = pwr["rate_m_yr"],
+                    physical_width_r2         = pwr["r2"],
+                )
+            else:
+                phys_width_row = dict(mean_physical_width_m=np.nan,
+                                      physical_width_trend_m_yr=np.nan,
+                                      physical_width_r2=np.nan)
+
+        asym_row = {}
+        if asym is not None:
+            vas = np.isfinite(asym)
+            asym_row["mean_width_asymmetry_m"] = float(np.nanmean(asym)) if vas.any() else np.nan
+            if vas.sum() >= 4:
+                ar = compute_migration_rate(yr, asym)
+                asym_row["width_asymmetry_trend_m_yr"] = ar["rate_m_yr"]
+                asym_row["width_asymmetry_r2"]         = ar["r2"]
+            else:
+                asym_row["width_asymmetry_trend_m_yr"] = np.nan
+                asym_row["width_asymmetry_r2"]         = np.nan
+
+        # Median and mean centre position across the cleaned series.
+        # Useful as a spatial reference for each transect (e.g. for joining
+        # back to a GeoDataFrame or plotting the channel location).
+        cm_finite = cm[np.isfinite(cm)]
+        centre_row = dict(
+            mean_centre_m   = float(np.mean(cm_finite))   if len(cm_finite) else np.nan,
+            median_centre_m = float(np.median(cm_finite)) if len(cm_finite) else np.nan,
+        )
+
         rows.append({
             transect_id_col: tid,
             **{f"mig_{k}": v for k, v in mig.items()},
+            **centre_row,
             **width_row,
+            **phys_width_row,
+            **asym_row,
         })
 
     return pd.DataFrame(rows)
 
 
-def flag_temporal_outliers(
-    df_fits,
-    transect_id_col="transect_id",
-    year_col="year",
-    centre_col="centre_m",
-    flag_col="flag",
-    flag_reason_col="flag_reason",
-    high_flag="HIGH",
-    include_low=True,
-    mad_multiplier=3.0,
-    min_high_obs=5,
-    output_outlier_col="temporal_outlier",
-    output_envelope_col="temporal_envelope_m",
+def filter_migration_table(
+    df_summary,
+    rate_col="mig_rate_m_yr",
+    r2_col="mig_r2",
+    mk_p_col="mig_mk_p_value",
+    mad_k=5.0,
+    min_r2=0.10,
+    max_mk_p=0.10,
 ):
     """
-    Flag transect-year observations whose centre_m falls outside the
-    MAD-based envelope of the per-transect time series.
+    Apply two independent screens to the migration summary table produced by
+    ``build_migration_table`` and return a filtered copy.
 
-    The envelope is computed from HIGH (and optionally LOW) observations
-    only, making it resistant to the very outliers it is designed to catch.
-    Flagged observations are marked in output_outlier_col and their
-    flag_reason is updated to TEMPORAL_OUTLIER; flag is downgraded to LOW
-    rather than FAILED so that centre_m is retained for inspection but
-    down-weighted in migration regression via the NaN centre_m_std path.
+    Upstream outlier positions have already been removed by
+    ``clean_centre_series`` (called inside ``build_migration_table``), so this
+    function needs only to remove transects with unrealistic ensemble-level
+    rates (screen 1) and those with no detectable trend signal (screen 2).
+    The former OLS/Theil-Sen agreement screen is no longer needed because
+    position pre-cleaning prevents OLS from being inflated by outliers.
+
+    Screens
+    -------
+    1. **MAD-based rate cap** — removes transects whose absolute OLS migration
+       rate is a statistical outlier at the reach scale.  Because
+       ``clean_centre_series`` has already removed per-observation position
+       outliers, most reach-scale rate anomalies reflect genuine rapid
+       migration; the default 5×MAD cap is intentionally generous.  Tighten
+       to 3–4 if isolated tracking errors are known to inflate rates at
+       specific transects despite per-observation cleaning.
+    2. **Minimum trend quality** (OR logic) — retains a transect when it shows
+       directional migration signal by *either* of two complementary measures:
+       **OLS R² > min_r2** (position tracks a linear trend through time) OR
+       **MK p < max_mk_p** (rank order of positions is unlikely to be random).
+       The OR is intentional: R² and MK are not redundant.  A transect with
+       noisy position scatter but a consistent direction of movement can yield
+       weak R² yet a significant MK p-value.  Requiring either signal alone
+       retains genuinely migrating reaches that AND logic would discard.
+       Transects failing both tests show no reliable directional trend.
 
     Parameters
     ----------
-    mad_multiplier  : envelope half-width in MAD units (default 3.0)
-                      3.0 corresponds roughly to ±4.5σ for Gaussian data;
-                      use 2.5 for tighter rejection on noisy systems
-    min_high_obs    : minimum HIGH observations required to compute the
-                      envelope; transects below this threshold are skipped
-                      (no constraint applied)
-    include_low     : if True, LOW observations also contribute to the
-                      MAD calculation alongside HIGH
+    df_summary  : pd.DataFrame
+        Output of ``build_migration_table``.  Must contain ``rate_col`` and
+        ``r2_col``; ``mk_p_col`` is used when present.
+    rate_col    : str, default "mig_rate_m_yr"
+        OLS migration rate column (m/yr).
+    r2_col      : str, default "mig_r2"
+        OLS R² column.
+    mk_p_col    : str, default "mig_mk_p_value"
+        Mann-Kendall two-sided p-value column. The MK component of screen 2
+        is skipped when this column is absent.
+    mad_k       : float, default 5.0
+        MAD multiplier for screen 1.
+        ``rate_cap = median(|rate|) + mad_k × 1.4826 × MAD(|rate|)``.
+    min_r2      : float, default 0.10
+        Minimum OLS R² to pass screen 2 via the OLS path.
+    max_mk_p    : float, default 0.10
+        Maximum MK p-value to pass screen 2 via the non-parametric path.
 
     Returns
     -------
-    df_fits with added columns:
-        temporal_outlier    : bool  — True if outside MAD envelope
-        temporal_envelope_m : float — half-width of envelope (MAD × multiplier)
-        centre_m_tcon       : float — centre_m where in-envelope, else NaN
+    df_filtered : pd.DataFrame
+        Subset of ``df_summary`` containing only retained transects.
+    robust_mask : pd.Series (bool)
+        Boolean mask aligned with ``df_summary.index``; True = retained.
     """
-    df = df_fits.copy()
-    df[output_outlier_col]  = False
-    df[output_envelope_col] = np.nan
-    df["centre_m_tcon"]     = df[centre_col].copy()
+    rates_abs = df_summary[rate_col].abs()
 
-    for tid, grp in df.groupby(transect_id_col):
+    # ── Screen 1: MAD-based rate cap ─────────────────────────────────────────
+    med_rate  = float(rates_abs.median())
+    mad_rate  = float((rates_abs - med_rate).abs().median())
+    rate_cap  = med_rate + mad_k * 1.4826 * mad_rate
+    mask_rate = rates_abs <= rate_cap
 
-        # ── Compute envelope from HIGH (+ optionally LOW) observations ────────
-        if include_low:
-            ref_mask = grp[flag_col].isin([high_flag, "LOW"])
-        else:
-            ref_mask = grp[flag_col] == high_flag
+    # ── Screen 2: Minimum trend quality ──────────────────────────────────────
+    mask_quality = df_summary[r2_col] > min_r2
+    if mk_p_col in df_summary.columns:
+        mask_quality = mask_quality | (df_summary[mk_p_col] < max_mk_p)
 
-        ref_centres = grp.loc[ref_mask, centre_col].dropna()
+    # ── Combine ───────────────────────────────────────────────────────────────
+    robust_mask = mask_rate & mask_quality
+    df_filtered = df_summary[robust_mask].copy()
 
-        if len(ref_centres) < min_high_obs:
-            # Too few observations to form a reliable envelope — skip
-            continue
+    n_total   = len(df_summary)
+    n_removed = int((~robust_mask).sum())
+    print(f"filter_migration_table : {n_removed} transects removed  "
+          f"({n_removed / max(n_total, 1) * 100:.1f}%)  "
+          f"→ {len(df_filtered)} retained")
+    print(f"  Rate cap ({mad_k}×MAD)     : {rate_cap:.1f} m/yr  "
+          f"  removed: {int((~mask_rate).sum())}")
+    print(f"  Trend quality (R²/MK)    :   "
+          f"  removed: {int((~mask_quality).sum())}")
 
-        median_c = float(ref_centres.median())
-        mad_c    = float((ref_centres - median_c).abs().median())
-
-        # MAD = 0 means all observations are identical — skip
-        # (perfectly stable transect OR all values the same artefact)
-        if mad_c < 1e-6:
-            continue
-
-        half_width = mad_multiplier * mad_c
-        lo = median_c - half_width
-        hi = median_c + half_width
-
-        # ── Apply to all observations for this transect ───────────────────────
-        idx       = grp.index
-        centres   = df.loc[idx, centre_col]
-        has_val   = np.isfinite(centres)
-        is_out    = has_val & ((centres < lo) | (centres > hi))
-
-        df.loc[idx[is_out],  output_outlier_col]  = True
-        df.loc[idx,          output_envelope_col] = half_width
-        df.loc[idx[is_out],  "centre_m_tcon"]     = np.nan
-
-        # Downgrade flag to LOW (not FAILED — preserve for inspection)
-        # Only downgrade HIGH/LOW — do not touch OCCLUDED/FAILED
-        downgradeable = is_out & df.loc[idx, flag_col].isin([high_flag, "LOW"])
-        if flag_reason_col in df.columns:
-            df.loc[idx[downgradeable], flag_reason_col] = "TEMPORAL_OUTLIER"
-
-    n_flagged = df[output_outlier_col].sum()
-    n_total   = np.isfinite(df[centre_col]).sum()
-    print(f"Temporal outliers flagged : {n_flagged} of {n_total} "
-          f"({100 * n_flagged / max(n_total, 1):.1f}%)")
-    print(f"Per-transect envelope     : "
-          f"median {df[output_envelope_col].median():.0f} m  "
-          f"(MAD × {mad_multiplier})")
-
-    return df
+    return df_filtered, robust_mask
 
 
 # ====================================================================
@@ -1727,12 +2038,20 @@ def migration_kinematics(years, centre_m, centre_m_std=None,
     -------
     dict with keys:
         rate_m_yr, rate_std, r2, p_value, n_obs
-        net_displacement_m   : observed C(last) - C(first) [metres]
-        cumulative_centre_m  : C(t) - C(year0) array [metres]
-        total_path_m         : sum |delta C| over measured (non-filled) steps
-        path_sinuosity       : total_path / |net_displacement|
+        net_displacement_m      : observed C(last) - C(first) [metres]
+        cumulative_centre_m    : C(t) - C(year0) array [metres]
+        total_path_m           : sum |delta C| over measured (non-filled) steps
+        lateral_excursion_ratio: total_path / |net_displacement|.  Measures
+                                 how much cumulative lateral excursion
+                                 occurred relative to the net shift.  A
+                                 purely directional migrator = 1.0; a
+                                 back-and-forth oscillator >> 1.0.  NaN
+                                 when net_displacement_m = 0.  NOTE: this
+                                 is NOT planform sinuosity (channel-thalweg
+                                 length / valley length); both numerator and
+                                 denominator are cross-channel distances.
         directional_persistence
-        oscillation_ratio    : 1 - |net| / total_path
+        oscillation_ratio      : 1 - |net| / total_path
     """
     valid = np.isfinite(centre_m) & np.isfinite(years)
     if valid.sum() < min_obs:
@@ -1740,7 +2059,7 @@ def migration_kinematics(years, centre_m, centre_m_std=None,
             rate_m_yr=np.nan, rate_std=np.nan, r2=np.nan, p_value=np.nan,
             n_obs=int(valid.sum()), net_displacement_m=np.nan,
             cumulative_centre_m=np.full(len(centre_m), np.nan),
-            total_path_m=np.nan, path_sinuosity=np.nan,
+            total_path_m=np.nan, lateral_excursion_ratio=np.nan,
             directional_persistence=np.nan, oscillation_ratio=np.nan,
         )
 
@@ -1752,7 +2071,8 @@ def migration_kinematics(years, centre_m, centre_m_std=None,
         has_weight = np.isfinite(std_) & (std_ > 0)
         med_std = float(np.nanmedian(std_[has_weight])) if has_weight.any() else pixel_size
         std_[~has_weight] = med_std * 3.0
-        std_min = pixel_size / 2.0
+        # Floor at 0.1 × pixel_size (~3 m for Landsat): see compute_migration_rate.
+        std_min = pixel_size * 0.1
         std_max = max(2.0 * float(np.nanpercentile(std_, 95)), std_min + 1.0)
         std_ = np.clip(std_, std_min, std_max)
         w = 1.0 / std_ ** 2
@@ -1811,22 +2131,161 @@ def migration_kinematics(years, centre_m, centre_m_std=None,
     else:
         dp = np.nan
 
-    sinuosity = float(total_path / abs(net)) if net != 0.0 else np.inf
+    lateral_excursion_ratio = (float(total_path / abs(net))
+                               if (net != 0.0 and total_path > 0)
+                               else np.nan)
     osc_ratio = float(1.0 - abs(net) / total_path) if total_path > 0 else np.nan
 
     return dict(
-        rate_m_yr              = float(slope),
-        rate_std               = se,
-        r2                     = r2,
-        p_value                = pv,
-        n_obs                  = int(n),
-        net_displacement_m     = net,
-        cumulative_centre_m    = cumulative,
-        total_path_m           = total_path,
-        path_sinuosity         = sinuosity,
+        rate_m_yr               = float(slope),
+        rate_std                = se,
+        r2                      = r2,
+        p_value                 = pv,
+        n_obs                   = int(n),
+        net_displacement_m      = net,
+        cumulative_centre_m     = cumulative,
+        total_path_m            = total_path,
+        lateral_excursion_ratio = lateral_excursion_ratio,
         directional_persistence = dp,
-        oscillation_ratio      = osc_ratio,
+        oscillation_ratio       = osc_ratio,
     )
+
+
+# ====================================================================
+# 10b.  Planform sinuosity
+# ====================================================================
+
+def compute_planform_sinuosity(
+    df_fits,
+    transects_gdf,
+    window_transects=15,
+    transect_id_col="transect_id",
+    year_col="year",
+    centre_col="centre_m",
+    along_valley_col="along_valley_m",
+    min_valid_fraction=0.7,
+):
+    """
+    Estimate planform sinuosity per (transect, year).
+
+    For each year the channel-centre position (centre_m) at each transect is
+    projected back to UTM via ``transect_geom.interpolate(centre_m)``.  The
+    resulting sequence of points approximates the thalweg path.  Planform
+    sinuosity at the centre transect of a sliding window is then:
+
+        sinuosity = thalweg_length_m / valley_length_m
+
+    where ``thalweg_length_m`` is the summed Euclidean distance between
+    consecutive projected centres across the window, and ``valley_length_m``
+    is the span of ``along_valley_m`` across the same window.
+
+    This is the standard hydraulic-geometry planform sinuosity (channel path
+    length / valley path length) and is DISTINCT from the
+    ``lateral_excursion_ratio`` in ``migration_kinematics``, which measures
+    temporal cross-channel excursion relative to net displacement.
+
+    Parameters
+    ----------
+    df_fits           : DataFrame with per-(transect, year) fit records.
+                        Must contain ``transect_id_col``, ``year_col``,
+                        ``centre_col``, and ``along_valley_col``.
+    transects_gdf     : GeoDataFrame with transect LineString geometries in a
+                        projected CRS (e.g. UTM). Must contain
+                        ``transect_id_col``.
+    window_transects  : number of consecutive transects spanning each
+                        sinuosity estimate.  Odd values give a symmetric
+                        window; default 15 (~1.5 km at 100 m spacing).
+    transect_id_col   : column name for transect identifiers.
+    year_col          : column name for year.
+    centre_col        : column name for channel centre (metres along transect).
+    along_valley_col  : column name for along-valley distance (m).
+    min_valid_fraction: fraction of window transects with finite ``centre_m``
+                        required to attempt a sinuosity estimate.  Default 0.7.
+
+    Returns
+    -------
+    DataFrame with columns:
+        transect_id        : centre transect of the estimation window
+        year               : year
+        planform_sinuosity : thalweg_length_m / valley_length_m  (>= 1.0)
+        thalweg_length_m   : approximated thalweg length over window (m)
+        valley_length_m    : along_valley_m span of the window (m)
+
+    Notes
+    -----
+    * Returns NaN when fewer than ``min_valid_fraction`` of the window has
+      a finite ``centre_m``, or when ``valley_length_m`` is zero.
+    * Accuracy improves with denser transect spacing.  Very large windows
+      smooth out local bends.
+    * Points with ``centre_m`` outside ``[0, geom.length]`` are treated as
+      invalid and excluded from the window thalweg.
+    """
+    geom_lookup = dict(zip(transects_gdf[transect_id_col],
+                           transects_gdf.geometry))
+
+    # Ordered transect list by along_valley_m (ascending)
+    av_series = (df_fits.drop_duplicates(transect_id_col)
+                        .set_index(transect_id_col)[along_valley_col]
+                        .sort_values())
+    transect_order = av_series.index.tolist()
+    av_arr         = av_series.values.astype(float)
+    n_t            = len(transect_order)
+
+    half         = window_transects // 2
+    min_valid_n  = max(2, int(np.ceil(min_valid_fraction * window_transects)))
+
+    rows = []
+
+    for year, yr_grp in df_fits.groupby(year_col):
+        centre_by_tid = yr_grp.set_index(transect_id_col)[centre_col]
+
+        for i, tid in enumerate(transect_order):
+            i_lo = max(0, i - half)
+            i_hi = min(n_t, i + half + 1)
+
+            if (i_hi - i_lo) < 3:
+                continue
+
+            win_tids = transect_order[i_lo:i_hi]
+            win_av   = av_arr[i_lo:i_hi]
+
+            # Project each centre_m to a UTM Point; collect ordered valid pts
+            valid_pts = []
+            for wt in win_tids:
+                geom   = geom_lookup.get(wt)
+                cm_val = float(centre_by_tid.get(wt, np.nan))
+                if (geom is not None
+                        and np.isfinite(cm_val)
+                        and 0.0 <= cm_val <= geom.length):
+                    valid_pts.append(geom.interpolate(cm_val))
+
+            if len(valid_pts) < min_valid_n:
+                rows.append(dict(
+                    transect_id       = tid,
+                    year              = year,
+                    planform_sinuosity = np.nan,
+                    thalweg_length_m  = np.nan,
+                    valley_length_m   = float(win_av[-1] - win_av[0]),
+                ))
+                continue
+
+            # Thalweg: sum of Euclidean distances between consecutive valid pts
+            thalweg = float(sum(
+                valid_pts[k].distance(valid_pts[k + 1])
+                for k in range(len(valid_pts) - 1)
+            ))
+
+            valley = float(win_av[-1] - win_av[0])
+
+            rows.append(dict(
+                transect_id        = tid,
+                year               = year,
+                planform_sinuosity = float(thalweg / valley) if valley > 0 else np.nan,
+                thalweg_length_m   = thalweg,
+                valley_length_m    = valley,
+            ))
+
+    return pd.DataFrame(rows)
 
 
 # ====================================================================
@@ -1986,7 +2445,8 @@ if __name__ == "__main__":
     print("           precompute_valley_zones(),")
     print("           compute_migration_rate(), interpolate_gaps(),")
     print("           build_migration_table(), detect_avulsions(),")
-    print("           migration_kinematics(), estimate_adaptive_thresholds(),")
+    print("           migration_kinematics(), compute_planform_sinuosity(),")
+    print("           estimate_adaptive_thresholds(),")
     print("           compute_braiding_index()")
     print("  Index type: NDWI (default) | set index_type='AWEI' and adjust thresholds")
     print("  flag_reason field: LOW_AMP | LOW_R2 | LOW_SNR | LOW_WIDE |")

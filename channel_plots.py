@@ -12,12 +12,14 @@ Also see Notebook channel_migration_zambezi.ipynb
 
 Figures
 -------
-  1. plot_hovmoller_position()   — space-time lateral position diagram
-  2. plot_hovmoller_width()      — space-time channel width diagram
-  3. plot_migration_profile()    — along-valley migration rate with CI
-  4. plot_transect_fits()        — Gaussian fit gallery (diagnostic)
-  5. plot_migration_trajectories()— selected transects: position time-series
-  6. plot_width_vs_migration()   — width–migration rate correlation
+  1. plot_hovmoller_position()          — space-time lateral position diagram
+  2. plot_hovmoller_width()             — space-time channel width diagram
+  3. plot_migration_profile()           — along-valley migration rate with CI
+  4. plot_transect_fits()               — Gaussian fit gallery (diagnostic)
+  5. plot_migration_trajectories()      — selected transects: position time-series
+  6. plot_width_vs_migration()          — width–migration rate correlation
+  7. plot_planform_sinuosity_hovmoller()— space-time planform sinuosity diagram
+  8. plot_planform_sinuosity_timeseries()— selected transects: sinuosity time-series
 
 Style: clean serif.
        No top/right spines, 300 dpi, tight layout.
@@ -694,6 +696,301 @@ def plot_width_vs_migration(summary_df,
 
 
 # ══════════════════════════════════════════════════════════════════════════════
+# Figure 7 — Planform sinuosity: Hovmöller
+# ══════════════════════════════════════════════════════════════════════════════
+
+def plot_planform_sinuosity_hovmoller(
+    sinuosity_df,
+    transect_id_col="transect_id",
+    year_col="year",
+    sinuosity_col="planform_sinuosity",
+    along_valley_col=None,
+    transect_spacing_m=100,
+    smooth_along_valley=3,
+    vmax=None,
+    figsize=(10, 5),
+    save_path=None,
+):
+    """
+    Space-time (Hovmöller) diagram of planform sinuosity.
+
+    x-axis : along-valley distance (km)
+    y-axis : year
+    colour : planform_sinuosity — white at 1.0, saturated colour toward high end
+
+    Reveals whether sinuosity is increasing or decreasing over time, and
+    whether high-sinuosity reaches correspond to active migration zones.
+
+    Parameters
+    ----------
+    sinuosity_df      : output of ``compute_planform_sinuosity()``
+    along_valley_col  : optional column in sinuosity_df with along-valley
+                        distance (m).  If None, transects are spaced evenly
+                        at ``transect_spacing_m``.
+    smooth_along_valley: running-mean kernel size (transects) applied along
+                        x-axis before plotting.  Reduces single-transect
+                        artefacts.  Set to 1 to disable.
+    vmax              : colour-scale upper limit.  Defaults to 95th percentile
+                        of sinuosity values.
+    """
+    df = sinuosity_df.dropna(subset=[sinuosity_col]).copy()
+
+    pivot = df.pivot_table(index=year_col,
+                           columns=transect_id_col,
+                           values=sinuosity_col,
+                           aggfunc="median")
+    pivot = pivot.sort_index(axis=0).sort_index(axis=1)
+
+    years        = pivot.index.values.astype(float)
+    transect_ids = pivot.columns.values
+
+    if along_valley_col and along_valley_col in df.columns:
+        av_pos = (df.drop_duplicates(transect_id_col)
+                    .set_index(transect_id_col)[along_valley_col]
+                    .reindex(transect_ids).values.astype(float))
+    else:
+        av_pos = np.arange(len(transect_ids)) * transect_spacing_m
+
+    Z = pivot.values.copy()
+
+    if smooth_along_valley > 1:
+        valid = np.isfinite(Z)
+        Z_filled = np.where(valid, Z, 1.0)  # fill with 1 (straight channel)
+        Z = uniform_filter1d(Z_filled, size=smooth_along_valley, axis=1)
+        Z[~valid] = np.nan
+
+    if vmax is None:
+        vmax = float(np.nanpercentile(Z, 95))
+    vmax = max(vmax, 1.05)
+
+    with mpl.rc_context(_STYLE):
+        fig, axes = plt.subplots(
+            2, 1, figsize=figsize,
+            gridspec_kw={"height_ratios": [4, 1.2]},
+            sharex=True,
+        )
+        ax_hov, ax_prof = axes
+
+        # ── Panel (a): Hovmöller ──────────────────────────────────────────────
+        norm = Normalize(vmin=1.0, vmax=vmax)
+        im = ax_hov.pcolormesh(
+            av_pos / 1000, years, Z,
+            cmap="YlOrRd", norm=norm,
+            shading="nearest", rasterized=True,
+        )
+        cb = fig.colorbar(im, ax=ax_hov, pad=0.02, fraction=0.03)
+        cb.set_label("Planform sinuosity", fontsize=8)
+        cb.ax.tick_params(labelsize=7)
+
+        ax_hov.set_ylabel("Year")
+        ax_hov.set_title("Space–time diagram: planform sinuosity")
+        ax_hov.yaxis.set_major_locator(mticker.MultipleLocator(5))
+        _label_subplot(ax_hov, "(a)")
+        _despine(ax_hov)
+
+        # ── Panel (b): along-valley temporal-mean profile + IQR ──────────────
+        with np.errstate(all="ignore"):
+            prof_med = np.nanmedian(Z, axis=0)
+            prof_q25 = np.nanpercentile(Z, 25, axis=0)
+            prof_q75 = np.nanpercentile(Z, 75, axis=0)
+
+        ax_prof.fill_between(av_pos / 1000, prof_q25, prof_q75,
+                             color="#ef8a62", alpha=0.35, lw=0,
+                             label="IQR (years)")
+        ax_prof.plot(av_pos / 1000, prof_med,
+                     color="#b2182b", lw=1.2, label="Median")
+        ax_prof.axhline(1.0, color="0.5", lw=0.7, ls="--", zorder=0)
+
+        ax_prof.set_xlabel("Along-valley distance (km)")
+        ax_prof.set_ylabel("Sinuosity")
+        ax_prof.legend(frameon=False, fontsize=7, loc="upper right")
+        _label_subplot(ax_prof, "(b)")
+        _despine(ax_prof)
+
+        fig.tight_layout()
+        if save_path:
+            fig.savefig(save_path, dpi=300, bbox_inches="tight")
+    return fig, axes
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# Figure 8 — Planform sinuosity: selected transect time-series
+# ══════════════════════════════════════════════════════════════════════════════
+
+def plot_planform_sinuosity_timeseries(
+    sinuosity_df,
+    selected_transects=None,
+    transect_id_col="transect_id",
+    year_col="year",
+    sinuosity_col="planform_sinuosity",
+    thalweg_col="thalweg_length_m",
+    valley_col="valley_length_m",
+    along_valley_col=None,
+    figsize=(11, 7),
+    save_path=None,
+):
+    """
+    Time-series of planform sinuosity for selected transects, with a
+    whole-dataset along-valley profile for context.
+
+    Panel (a) — sinuosity time-series
+        One line per selected transect.  Shaded IQR band from all transects
+        gives population context.  Horizontal dashed line at sinuosity = 1.
+
+    Panel (b) — along-valley sinuosity profile
+        Temporal median ± IQR (grey ribbon) for all transects.  Selected
+        transects are marked with coloured vertical lines.
+
+    Parameters
+    ----------
+    sinuosity_df        : output of ``compute_planform_sinuosity()``
+    selected_transects  : list of transect IDs to highlight.  If None, the
+                          five transects with the highest median sinuosity
+                          are selected automatically.
+    along_valley_col    : column in sinuosity_df with along-valley distance
+                          (m); used for panel (b) x-axis ordering.
+    """
+    df = sinuosity_df.dropna(subset=[sinuosity_col]).copy()
+
+    # ── Auto-select top-5 most sinuous transects if none given ───────────────
+    if selected_transects is None:
+        top = (df.groupby(transect_id_col)[sinuosity_col]
+                 .median()
+                 .nlargest(5)
+                 .index.tolist())
+        selected_transects = top
+
+    n       = len(selected_transects)
+    palette = plt.cm.tab10(np.linspace(0, 0.9, n))
+
+    # Along-valley ordering for profile panel
+    if along_valley_col and along_valley_col in df.columns:
+        av_lookup = (df.drop_duplicates(transect_id_col)
+                       .set_index(transect_id_col)[along_valley_col])
+    else:
+        av_lookup = None
+
+    # Population IQR band of sinuosity per year (all transects)
+    pop = df.groupby(year_col)[sinuosity_col]
+    pop_med = pop.median()
+    pop_q25 = pop.quantile(0.25)
+    pop_q75 = pop.quantile(0.75)
+    pop_years = pop_med.index.values.astype(float)
+
+    with mpl.rc_context(_STYLE):
+        fig, axes = plt.subplots(
+            2, 1, figsize=figsize,
+            gridspec_kw={"height_ratios": [3, 2]},
+        )
+        ax_ts, ax_prof = axes
+
+        # ── Panel (a): sinuosity time-series ─────────────────────────────────
+        ax_ts.fill_between(pop_years, pop_q25, pop_q75,
+                           color="0.85", lw=0, zorder=0,
+                           label="All-transect IQR")
+        ax_ts.plot(pop_years, pop_med,
+                   color="0.55", lw=1.0, ls="--", zorder=1,
+                   label="All-transect median")
+        ax_ts.axhline(1.0, color="0.4", lw=0.7, ls=":", zorder=0)
+
+        legend_handles = []
+        for tid, colour in zip(selected_transects, palette):
+            sub = (df[df[transect_id_col] == tid]
+                   .sort_values(year_col))
+            if sub.empty:
+                continue
+            yr  = sub[year_col].values.astype(float)
+            sin = sub[sinuosity_col].values.astype(float)
+
+            valid = np.isfinite(sin)
+            ax_ts.plot(yr[valid], sin[valid],
+                       color=colour, lw=1.4, zorder=3)
+            ax_ts.scatter(yr[valid], sin[valid],
+                          color=colour, s=22, zorder=4, lw=0)
+
+            # Trend annotation
+            if valid.sum() >= 4:
+                coef  = np.polyfit(yr[valid], sin[valid], 1)
+                yr_rng = np.array([yr[valid].min(), yr[valid].max()])
+                ax_ts.plot(yr_rng, np.polyval(coef, yr_rng),
+                           color=colour, lw=1.8, ls="-", zorder=5,
+                           alpha=0.55)
+                rate  = coef[0]
+                sign  = "+" if rate >= 0 else "−"
+                lbl   = f"T{tid}: {sign}{abs(rate):.4f} yr⁻¹"
+            else:
+                lbl = f"T{tid}"
+
+            from matplotlib.lines import Line2D as _L2D
+            legend_handles.append(
+                _L2D([0], [0], color=colour, lw=1.5, label=lbl)
+            )
+
+        # Background-band legend entries
+        from matplotlib.patches import Patch as _Patch
+        legend_handles = [
+            _Patch(fc="0.85", ec="none", label="All-transect IQR"),
+            _L2D([0], [0], color="0.55", lw=1.0, ls="--",
+                 label="All-transect median"),
+        ] + legend_handles
+
+        ax_ts.set_ylabel("Planform sinuosity")
+        ax_ts.set_title("Planform sinuosity — selected transects")
+        ax_ts.legend(handles=legend_handles, frameon=False,
+                     loc="upper left", ncol=2, fontsize=7)
+        _label_subplot(ax_ts, "(a)")
+        _despine(ax_ts)
+
+        # ── Panel (b): along-valley profile ──────────────────────────────────
+        if av_lookup is not None:
+            all_tids = (df.drop_duplicates(transect_id_col)
+                          .set_index(transect_id_col)
+                          .reindex(av_lookup.sort_values().index))
+            sorted_tids = av_lookup.sort_values().index.tolist()
+            x_av = av_lookup.reindex(sorted_tids).values.astype(float)
+
+            prof_vals = np.array([
+                df[df[transect_id_col] == t][sinuosity_col].median()
+                for t in sorted_tids
+            ])
+            prof_q25  = np.array([
+                df[df[transect_id_col] == t][sinuosity_col].quantile(0.25)
+                for t in sorted_tids
+            ])
+            prof_q75  = np.array([
+                df[df[transect_id_col] == t][sinuosity_col].quantile(0.75)
+                for t in sorted_tids
+            ])
+
+            ax_prof.fill_between(x_av / 1000, prof_q25, prof_q75,
+                                 color="0.85", lw=0, label="IQR (years)")
+            ax_prof.plot(x_av / 1000, prof_vals,
+                         color="0.3", lw=1.0, label="Temporal median")
+            ax_prof.axhline(1.0, color="0.4", lw=0.7, ls=":", zorder=0)
+
+            # Mark selected transects as vertical coloured lines
+            for tid, colour in zip(selected_transects, palette):
+                if tid in av_lookup.index:
+                    xv = float(av_lookup[tid]) / 1000
+                    ax_prof.axvline(xv, color=colour, lw=0.9,
+                                    ls="--", alpha=0.8)
+
+            ax_prof.set_xlabel("Along-valley distance (km)")
+        else:
+            ax_prof.set_xlabel("Transect (ordered)")
+
+        ax_prof.set_ylabel("Planform sinuosity")
+        ax_prof.legend(frameon=False, fontsize=7, loc="upper right")
+        _label_subplot(ax_prof, "(b)")
+        _despine(ax_prof)
+
+        fig.tight_layout()
+        if save_path:
+            fig.savefig(save_path, dpi=300, bbox_inches="tight")
+    return fig, axes
+
+
+# ══════════════════════════════════════════════════════════════════════════════
 # Convenience: render all figures at once
 # ══════════════════════════════════════════════════════════════════════════════
 
@@ -747,10 +1044,12 @@ def plot_all(fit_records_df, summary_df,
 if __name__ == "__main__":
     print("✓ channel_plots.py loaded.")
     print("  Figures available:")
-    print("    1. plot_hovmoller_position()   — space-time lateral position")
-    print("    2. plot_hovmoller_width()      — space-time channel width")
-    print("    3. plot_migration_profile()    — along-valley rate + width trend")
-    print("    4. plot_transect_fits()        — Gaussian fit diagnostic gallery")
-    print("    5. plot_migration_trajectories()— selected transect time-series")
-    print("    6. plot_width_vs_migration()   — width–migration correlation")
-    print("    plot_all()                     — render all six at once")
+    print("    1. plot_hovmoller_position()          — space-time lateral position")
+    print("    2. plot_hovmoller_width()             — space-time channel width")
+    print("    3. plot_migration_profile()           — along-valley rate + width trend")
+    print("    4. plot_transect_fits()               — Gaussian fit diagnostic gallery")
+    print("    5. plot_migration_trajectories()      — selected transect time-series")
+    print("    6. plot_width_vs_migration()          — width–migration correlation")
+    print("    7. plot_planform_sinuosity_hovmoller()— space-time sinuosity diagram")
+    print("    8. plot_planform_sinuosity_timeseries()— selected transect sinuosity")
+    print("    plot_all()                            — render 1–6 at once")

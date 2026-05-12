@@ -1,6 +1,6 @@
 # PyRiverShift
 
-**PyRiverShift: A Gaussian Transect Decomposition Framework for Quantifying Sub-Pixel River Lateral Channel Mobility**
+**PyRiverShift: A Gaussian Transect Decomposition Framework for Quantifying Sub-Pixel Lateral Channel Mobility**
 
 Manudeo Singh and Stephen Tooth  
 Department of Geography and Earth Sciences, Aberystwyth University, Wales, UK  
@@ -24,7 +24,7 @@ The framework is deliberately focused on systems with a single dominant channel 
 | Channel width | FWHM and inflection-based physical width |
 | Secondary thread detection | BIC-guided two-Gaussian mixture flags reaches with a second channel; primary outputs still refer to the dominant thread |
 | Quality flagging | `HIGH` / `LOW` / `OCCLUDED` / `FAILED` with specific `flag_reason` codes |
-| Migration rate | Weighted OLS regression with same-channel continuity filter |
+| Migration rate | Weighted OLS + Mann-Kendall/Theil-Sen; explicit pre-regression position cleaning via `clean_centre_series` |
 | Parallel execution | Multiprocessing over transects × years at Landsat scale |
 | Profile caching | NPZ cache for repeated analysis runs |
 
@@ -42,7 +42,7 @@ pyRiverShift/
 └── README.md
 ```
 
-The demo notebook (`channel_migration_demo.ipynb`) can be consulted to see full features.
+The demo notebook (`channel_migration_zambezi.ipynb`) can be consulted to see full features.
 
 ---
 
@@ -233,11 +233,59 @@ Each row in `df_fits` is one transect × year observation with columns:
 ### Step 4 — Compute migration rates
 
 ```python
-from channel_tracker import build_migration_table
+from channel_tracker import build_migration_table, filter_migration_table
 
-df_summary = build_migration_table(df_fits)
-# One row per transect: mig_rate_m_yr, rate_std, r2, p_value, ...
+# Step 4a: pre-clean positions and regress
+# clean_kwargs are forwarded to clean_centre_series(); defaults are shown
+df_summary = build_migration_table(
+    df_fits,
+    clean_kwargs=dict(pos_mad_k=3.0, step_mad_k=4.5),
+)
+# One row per transect: mig_rate_m_yr, mig_rate_std, mig_r2, mig_p_value,
+#   mig_mk_tau, mig_mk_p_value, mig_mk_slope_m_yr, mig_net_displacement_ols_m, ...
+
+# Step 4b: ensemble-level filter (MAD rate cap + trend quality)
+df_rob, mask = filter_migration_table(
+    df_summary,
+    mad_k=5.0,      # rate cap: median(|rate|) + 5 × 1.4826 × MAD
+    min_r2=0.10,    # screen 2: OLS R² threshold
+    max_mk_p=0.10,  # screen 2: Mann-Kendall p threshold (OR logic with R²)
+)
 ```
+
+The three-step pipeline is explicit and auditable:
+1. **`clean_centre_series`** (called inside `build_migration_table`) — per-transect position envelope and step-rate screens; adds `position_outlier`, `step_outlier`, `centre_m_clean` columns.
+2. **`compute_migration_rate`** — pure weighted OLS + MK/Theil-Sen on the cleaned series; no internal filtering.
+3. **`filter_migration_table`** — ensemble-level transect removal (outlier rate cap + minimum trend quality).
+
+> **Consistency note:** If you call `clean_centre_series` explicitly before `build_migration_table` (e.g. to inspect outlier flags or reuse the cleaned table for a Hovmöller plot), pass the **same** `pos_mad_k` and `step_mad_k` values to both calls. `build_migration_table` always runs `clean_centre_series` internally; mismatched thresholds will produce a different `centre_m_clean` series inside the regression than the one you inspected externally.
+
+`df_summary` contains one row per transect. Key output columns:
+
+| Column | Description |
+|---|---|
+| `mig_rate_m_yr` | OLS migration rate (m/yr); positive = toward transect far end |
+| `mig_rate_std` | Standard error of the OLS slope (m/yr) |
+| `mig_r2` | Weighted OLS R² of the position–year regression |
+| `mig_p_value` | Two-sided t-test p-value for the OLS slope |
+| `mig_n_obs` | Number of observations used after position cleaning |
+| `mig_net_displacement_ols_m` | `mig_rate_m_yr × (last_year − first_year)` in metres |
+| `mig_mk_tau` | Kendall's τ from Mann-Kendall trend test |
+| `mig_mk_p_value` | Mann-Kendall two-sided p-value; use alongside `mig_p_value` |
+| `mig_mk_slope_m_yr` | Theil-Sen slope (m/yr) — non-parametric companion to the OLS rate |
+| `mean_width_m` | Mean Gaussian FWHM channel width across all years (m) |
+| `width_trend_m_yr` | OLS trend in Gaussian FWHM width (m/yr) |
+| `width_r2` | R² of the width-trend regression |
+| `mean_physical_width_m` | Mean inflection-based physical width across all years (m) |
+| `physical_width_trend_m_yr` | OLS trend in physical width (m/yr) |
+| `physical_width_r2` | R² of the physical-width trend |
+| `mean_width_asymmetry_m` | Mean signed offset of the physical-width midpoint from Gaussian centre (m) |
+| `width_asymmetry_trend_m_yr` | OLS trend in width asymmetry (m/yr) |
+| `width_asymmetry_r2` | R² of the asymmetry trend |
+| `mean_centre_m` | Mean channel centre position across the cleaned time series (m along transect) |
+| `median_centre_m` | Median channel centre position across the cleaned time series (m along transect) |
+
+`mig_mk_slope_m_yr` (Theil-Sen, non-parametric) and `mig_rate_m_yr` (OLS) should agree in sign and approximate magnitude on well-behaved transects after cleaning; meaningful disagreement between the two flags residual position artefacts worth inspecting.
 
 ### Step 5 — Plot results
 
@@ -287,16 +335,73 @@ Key `FIT_PARAMS` calibration options:
 | `typical_channel_sigma` | None | Contextual width prior; triggers `LOW_WIDE` above 1.5× |
 | `pixel_size` | 30.0 | Sensor pixel spacing (m); use 10 for Sentinel-2, ~3–5 for PlanetScope |
 
-### `channel_tracker.flag_temporal_outliers()`
+### `channel_tracker.clean_centre_series()`
 
-MAD-envelope temporal outlier flagging per transect.
+Pre-regression position cleaning. Called automatically by `build_migration_table`; call it directly only when you need to inspect the outlier flags before regression.
 
 ```python
-from channel_tracker import flag_temporal_outliers
+from channel_tracker import clean_centre_series
 
-df_fits = flag_temporal_outliers(df_fits, mad_multiplier=3.0, min_high_obs=5)
-# Adds: temporal_outlier (bool), temporal_envelope_m, centre_m_tcon
+df_clean = clean_centre_series(
+    df_fits,
+    pos_mad_k=3.0,       # position envelope: half-width in MAD units
+    pos_min_obs=5,       # min observations to compute envelope
+    step_mad_k=4.5,      # step-rate screen: outlier multiplier
+    step_min_steps=6,    # min steps to compute step-rate statistics
+)
+# Adds: position_outlier (bool), step_outlier (bool), centre_m_clean (float)
 ```
+
+Two non-overlapping screens per transect:
+
+| Screen | What it catches | Output column |
+|---|---|---|
+| Position envelope | Stuck-sensor artefacts, ox-bow lock-on, persistent biases | `position_outlier` |
+| Step-rate outliers | Avulsion jumps, sudden large relocations | `step_outlier` |
+
+### `channel_tracker.filter_migration_table()`
+
+Ensemble-level transect filter applied after regression.
+
+```python
+from channel_tracker import filter_migration_table
+
+df_rob, mask = filter_migration_table(
+    df_summary,
+    mad_k=5.0,      # screen 1: rate cap multiplier
+    min_r2=0.10,    # screen 2: minimum OLS R²
+    max_mk_p=0.10,  # screen 2: maximum Mann-Kendall p-value
+)
+```
+
+| Screen | Logic |
+|---|---|
+| MAD rate cap | Remove transects where `|rate| > median + mad_k × 1.4826 × MAD` |
+| Trend quality | Retain if `R² > min_r2` **OR** `MK p < max_mk_p` |
+
+---
+
+## Coordinate sign convention
+
+All signed migration outputs (`mig_rate_m_yr`, `mig_net_displacement_ols_m`, `mean_width_asymmetry_m`) use the **transect geometric convention**:
+
+> **Positive = toward the transect far end** (increasing `centre_m` — the direction the transect was digitised).
+
+This is **not** the same as river-left or river-right. For a sinuous channel, the same UTM-positive direction is "river-right" migration at one meander bend and "river-left" at the next, depending on the local angle between the transect and the downstream flow direction. To convert to a hydraulic sign convention, multiply each transect's signed outputs by +1 or −1 derived from:
+
+```python
+import numpy as np
+from channel_tracker import transect_angle_from_geometry
+
+# transect_bearing: bearing of transect start→end (degrees, from transect geometry)
+# flow_bearing: downstream bearing of centreline at the crossing point
+# sign = +1 if transect "left" side is river-left, −1 otherwise
+angle_diff = (flow_bearing - transect_bearing + 360) % 360
+sign = 1 if angle_diff < 180 else -1
+```
+
+The raw geometric values are always stored as-is in output files; the hydraulic conversion is a post-processing step requiring a flow-direction column derived from the centreline GeoPackage.
+
 ---
 
 ## Quality flag vocabulary
@@ -305,12 +410,12 @@ df_fits = flag_temporal_outliers(df_fits, mad_multiplier=3.0, min_high_obs=5)
 |---|---|
 | `HIGH` | Well-resolved fit; suitable for migration rate estimation |
 | `LOW` | Fit converged but fails one or more quality thresholds |
-| `OCCLUDED` | Canopy or shadow suppressing water signal |
+| `OCCLUDED` | Canopy or shadow suppressing water signal (**work in progress** — currently only effective for very narrow rivers where canopy covers the full channel width; use with caution on wider systems) |
 | `FAILED` | No convergence or insufficient data |
 
 `flag_reason` codes for LOW/FAILED observations:
 
-`LOW_AMP` · `LOW_R2` · `LOW_SNR` · `LOW_UNRESOLVED` · `LOW_RESOLUTION` · `LOW_WIDE` · `LOW_SIGMA` · `OCCLUDED` · `FLAT_SIGNAL` · `CONTINUITY` · `CONVERGENCE_FAILED` · `INSUFFICIENT_DATA`
+`LOW_AMP` · `LOW_R2` · `LOW_SNR` · `LOW_UNRESOLVED` · `LOW_RESOLUTION` · `LOW_WIDE` · `LOW_SIGMA` · `OCCLUDED` · `FLAT_SIGNAL` · `CONTINUITY` · `CONVERGENCE_FAILED` · `BOUNDS_VIOLATION` · `INSUFFICIENT_DATA`
 
 ---
 
@@ -328,7 +433,7 @@ df_fits = flag_temporal_outliers(df_fits, mad_multiplier=3.0, min_high_obs=5)
 
 If you use PyRiverShift in your research, please cite:
 
-> Singh, M. and Tooth, S. (*in preparation*). PyRiverShift: A Gaussian Transect Decomposition Framework for Quantifying Sub-Pixel River Lateral Channel Mobility. *IEEE Geoscience and Remote Sensing Letters*.
+> Singh, M. and Tooth, S. (submitted). PyRiverShift: A Gaussian Transect Decomposition Framework for Quantifying Sub-Pixel Lateral Channel Mobility. *IEEE Geoscience and Remote Sensing Letters*.
 
 ---
 
