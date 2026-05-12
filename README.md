@@ -187,7 +187,7 @@ ndwi_profiles, ndvi_profiles = extract_transect_profiles(
     ds, transects, x_arrays, years,
     transect_id_col=TRANSECT_ID_COL,
     ndwi_var="NDWI",
-    ndvi_var="NDVI",
+    ndvi_var="NDVI",       # optional; set to None to skip canopy occlusion detection
     cache_path="cache/profiles.npz",   # reload instantly on re-run
 )
 ```

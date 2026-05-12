@@ -84,10 +84,10 @@ def run_parallel_fits(
     years_arr,
     x_arrays,
     ndwi_profiles,
-    ndvi_profiles,
-    valley_zones,
-    angle_map,
-    FIT_PARAMS,
+    ndvi_profiles=None,
+    valley_zones=None,
+    angle_map=None,
+    FIT_PARAMS=None,
     transect_id_col="transect_id",
     along_valley_col="along_valley_m",
     max_workers=None,
@@ -106,8 +106,10 @@ def run_parallel_fits(
         {tid: 1D x-coordinate array along transect}
     ndwi_profiles : dict
         {tid: 2D array [year, distance] of NDWI values}
-    ndvi_profiles : dict
-        {tid: 2D array [year, distance] of NDVI values}
+    ndvi_profiles : dict or None
+        {tid: 2D array [year, distance] of NDVI values}.
+        Pass None (default) when NDVI is unavailable; canopy occlusion
+        detection will be skipped for all observations.
     valley_zones : dict
         {tid: {"centre_zone": (idx0, idx1), "xmin": m, "xmax": m}}
     angle_map : dict
@@ -149,7 +151,7 @@ def run_parallel_fits(
 
         x = x_arrays[tid]
         ndwi_mat = ndwi_profiles[tid]
-        ndvi_mat = ndvi_profiles[tid]
+        ndvi_mat = ndvi_profiles[tid] if ndvi_profiles is not None else None
 
         for yi, yr in enumerate(years_arr):
             jobs.append((
@@ -158,7 +160,7 @@ def run_parallel_fits(
                 yr,
                 x,
                 ndwi_mat[yi],
-                ndvi_mat[yi],
+                ndvi_mat[yi] if ndvi_mat is not None else None,
                 cz,
                 FIT_PARAMS,
                 angle_deg,

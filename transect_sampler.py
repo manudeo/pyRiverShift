@@ -129,32 +129,39 @@ def _worker(job):
     ----------
     job : tuple containing:
         (tid, xs, ys, ndwi, ndvi, x_coords, y_coords, use_shared)
+        ndvi may be None (or a None sentinel) when NDVI extraction is not required.
 
     Returns
     -------
-    tid, ndwi_mat, ndvi_mat
+    tid, ndwi_mat, ndvi_mat (ndvi_mat is None when ndvi_src is None)
     """
     tid, xs, ys, ndwi_src, ndvi_src, x_coords, y_coords, use_shared = job
 
     if use_shared:
         shm_ndwi, ndwi = _attach_shared(ndwi_src)
-        shm_ndvi, ndvi = _attach_shared(ndvi_src)
     else:
         ndwi = ndwi_src
-        ndvi = ndvi_src
 
     ix = _nearest_indices(x_coords, xs)
     iy = _nearest_indices(y_coords, ys)
 
-    # Fully vectorized (fastest)
-    ndwi_mat = ndwi[:, iy, ix]
-    ndvi_mat = ndvi[:, iy, ix]
+    ndwi_mat = ndwi[:, iy, ix].astype(np.float32)
 
     if use_shared:
         shm_ndwi.close()
-        shm_ndvi.close()
 
-    return tid, ndwi_mat.astype(np.float32), ndvi_mat.astype(np.float32)
+    if ndvi_src is not None:
+        if use_shared:
+            shm_ndvi, ndvi = _attach_shared(ndvi_src)
+        else:
+            ndvi = ndvi_src
+        ndvi_mat = ndvi[:, iy, ix].astype(np.float32)
+        if use_shared:
+            shm_ndvi.close()
+    else:
+        ndvi_mat = None
+
+    return tid, ndwi_mat, ndvi_mat
 
 
 # =========================================================
@@ -168,7 +175,7 @@ def extract_transect_profiles(
     years,
     transect_id_col="transect_id",
     ndwi_var="NDWI",
-    ndvi_var="NDVI",
+    ndvi_var=None,
     x_dim="x",
     y_dim="y",
     max_workers=None,
@@ -176,14 +183,14 @@ def extract_transect_profiles(
     cache_path=None,
 ):
     """
-    Extract NDWI and NDVI profiles along transects.
+    Extract NDWI (and optionally NDVI) profiles along transects.
 
     This is the ONLY function you need to call from your notebook.
 
     Parameters
     ----------
     ds : xr.Dataset
-        Dataset containing NDWI and NDVI variables.
+        Dataset containing NDWI and optionally NDVI variables.
 
     transects : GeoDataFrame
         Transect geometries.
@@ -195,7 +202,11 @@ def extract_transect_profiles(
         Years to extract
 
     transect_id_col : str
-    ndwi_var, ndvi_var : str
+    ndwi_var : str
+        Name of the NDWI variable in ds.
+    ndvi_var : str or None
+        Name of the NDVI variable in ds. Set to None (default) when NDVI is
+        not available or not needed; canopy occlusion detection will be skipped.
     x_dim, y_dim : str
 
     max_workers : int or None
@@ -210,7 +221,8 @@ def extract_transect_profiles(
     Returns
     -------
     ndwi_profiles : dict
-    ndvi_profiles : dict
+    ndvi_profiles : dict or None
+        None when ndvi_var was not supplied.
     """
 
     # -----------------------------------------------------
@@ -219,7 +231,8 @@ def extract_transect_profiles(
     if cache_path and os.path.exists(cache_path):
         print(f"Loading cache: {cache_path}")
         data = np.load(cache_path, allow_pickle=True)
-        return data["ndwi"].item(), data["ndvi"].item()
+        ndvi_cached = data["ndvi"].item() if "ndvi" in data else None
+        return data["ndwi"].item(), ndvi_cached
 
     # -----------------------------------------------------
     # Hardware-aware config
@@ -236,7 +249,7 @@ def extract_transect_profiles(
     # -----------------------------------------------------
     print("Loading dataset into memory...")
     ndwi = ds[ndwi_var].sel(year=years).values.astype(np.float32)
-    ndvi = ds[ndvi_var].sel(year=years).values.astype(np.float32)
+    ndvi = ds[ndvi_var].sel(year=years).values.astype(np.float32) if ndvi_var is not None else None
 
     x_coords = ds[x_dim].values
     y_coords = ds[y_dim].values
@@ -247,7 +260,7 @@ def extract_transect_profiles(
     if use_shared_memory:
         print("Creating shared memory...")
         shm_ndwi, ndwi_meta = _create_shared(ndwi)
-        shm_ndvi, ndvi_meta = _create_shared(ndvi)
+        shm_ndvi, ndvi_meta = (_create_shared(ndvi) if ndvi is not None else (None, None))
     else:
         ndwi_meta = ndwi
         ndvi_meta = ndvi
@@ -282,14 +295,16 @@ def extract_transect_profiles(
         for f in tqdm(as_completed(futures), total=len(futures)):
             tid, ndwi_mat, ndvi_mat = f.result()
             ndwi_profiles[tid] = ndwi_mat
-            ndvi_profiles[tid] = ndvi_mat
+            if ndvi_mat is not None:
+                ndvi_profiles[tid] = ndvi_mat
 
     # -----------------------------------------------------
     # Cleanup
     # -----------------------------------------------------
     if use_shared_memory:
         shm_ndwi.close(); shm_ndwi.unlink()
-        shm_ndvi.close(); shm_ndvi.unlink()
+        if shm_ndvi is not None:
+            shm_ndvi.close(); shm_ndvi.unlink()
 
     # -----------------------------------------------------
     # Save cache
@@ -298,12 +313,10 @@ def extract_transect_profiles(
         cache_dir = os.path.dirname(cache_path)
         if cache_dir:
             os.makedirs(cache_dir, exist_ok=True)
-        np.savez_compressed(
-            cache_path,
-            ndwi=ndwi_profiles,
-            ndvi=ndvi_profiles,
-            years=np.array(years),
-        )
+        save_kwargs = dict(ndwi=ndwi_profiles, years=np.array(years))
+        if ndvi_profiles:
+            save_kwargs["ndvi"] = ndvi_profiles
+        np.savez_compressed(cache_path, **save_kwargs)
         print(f"Saved cache → {cache_path}")
 
-    return ndwi_profiles, ndvi_profiles
+    return ndwi_profiles, ndvi_profiles if ndvi_profiles else None
