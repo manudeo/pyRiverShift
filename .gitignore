@@ -32,6 +32,9 @@ Zambezi_figures_v*/
 *.geojson
 *.csv
 
+# Submission working folder (not tracked; demo notebook lives in demo/)
+PyRiverShift_submission_v1/
+
 # OS
 .DS_Store
 Thumbs.db
