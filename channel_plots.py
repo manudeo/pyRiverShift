@@ -1040,8 +1040,9 @@ def plot_all(fit_records_df, summary_df,
             fit_records_df, selected_transects,
             save_path=f"{output_prefix}_trajectories.pdf")
 
-    figs["scatter"] = plot_width_vs_migration(
-        summary_df, save_path=f"{output_prefix}_width_vs_migration.pdf")
+    if "mean_width_m" in summary_df.columns:
+        figs["scatter"] = plot_width_vs_migration(
+            summary_df, save_path=f"{output_prefix}_width_vs_migration.pdf")
 
     return figs
 
