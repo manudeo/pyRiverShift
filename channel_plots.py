@@ -401,10 +401,15 @@ def plot_transect_fits(transect_data,
                 ax.axvspan(cen - std, cen + std,
                            color=fc, alpha=0.18, zorder=3)
 
-                # FWHM band
-                hw = fit["width_m"] / 2 / 1000
-                ax.axvspan(cen - hw, cen + hw,
-                           color=fc, alpha=0.08, zorder=2)
+                # FWHM band -- optional: fit_channel_position() (current API)
+                # returns position only, not width_m, so this only draws when
+                # the caller has merged in a width (e.g. from
+                # channel_width.fit_channel_width, or an explicit proxy).
+                width_m = fit.get("width_m")
+                if width_m is not None and np.isfinite(width_m):
+                    hw = width_m / 2 / 1000
+                    ax.axvspan(cen - hw, cen + hw,
+                               color=fc, alpha=0.08, zorder=2)
 
                 ax.text(0.97, 0.95,
                         f"σ={fit['sigma_m']:.0f} m\nR²={fit['r2']:.2f}",
