@@ -384,6 +384,7 @@ def fit_channel_position(
     flat_signal_metric="amplitude",
     flat_signal_k=0.5,
     return_secondary_params=True,
+    abs_peak_floor=None,
 ):
     """Fit a Gaussian wetness signal and return its channel position.
 
@@ -426,6 +427,11 @@ def fit_channel_position(
         NDVI threshold used for canopy-supported occlusion detection.
     occlusion_thresh : float
         Wetness-index threshold used with NDVI for occlusion detection.
+    abs_peak_floor : float or None
+        Optional absolute floor on the peak index value in the centre zone,
+        applied only without NDVI (flag_reason ABS_PEAK_FLOOR).  Default None:
+        detectability is decided by contrast, not by an absolute index value.
+        Set -0.1 to reproduce versions before November 2026.
     canopy_frac_thresh : float
         Gaussian-weighted canopy fraction triggering OCCLUDED.
     pixel_size : float
@@ -522,15 +528,21 @@ def fit_channel_position(
         cz   = np.abs(x - mid) < half
 
     # ------------------------------------------------------------------
-    # 4.  No-NDVI no-signal guard
+    # 4.  Optional absolute-peak guard (off by default)
     # ------------------------------------------------------------------
-    # OCCLUDED should be reserved for canopy-supported evidence (NDVI-aware
-    # path in step 16). Without NDVI, this branch can only indicate lack of
-    # detectable water signal in the centre zone, not true channel occlusion.
-    if ndvi_w is None:
-        if cz.any() and float(y[cz].max()) < occlusion_thresh:
+    # Earlier versions rejected, as FLAT_SIGNAL, every profile whose maximum
+    # index value in the centre zone fell below occlusion_thresh (-0.1 NDWI)
+    # whenever NDVI was absent.  That is an absolute water threshold, which
+    # this framework exists to avoid: a narrow or partly mixed channel can sit
+    # well above its floodplain (contrast 0.3 NDWI or more) while never
+    # exceeding -0.1, and it was those channels, the narrow-in-pixels case,
+    # that the guard discarded.  Detectability is now decided only by contrast
+    # (step 5) and by the fit itself.  Pass abs_peak_floor=-0.1 to reproduce
+    # the earlier behaviour.
+    if abs_peak_floor is not None and ndvi_w is None:
+        if cz.any() and float(y[cz].max()) < float(abs_peak_floor):
             result["flag"]        = "FAILED"
-            result["flag_reason"] = "FLAT_SIGNAL"
+            result["flag_reason"] = "ABS_PEAK_FLOOR"
             return result
 
     # ------------------------------------------------------------------
