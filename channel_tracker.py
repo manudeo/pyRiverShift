@@ -110,10 +110,12 @@ def _local_fit_r2(x, y, y_pred, centre_m, sigma_m, max_sigma_m, dx_eff,
                   min_points=5):
     """Compute R² for the fitted channel feature rather than the whole transect.
 
-    The local window is approximately ±3 fitted sigma, with at least two
-    effective sample spacings on either side and a hard ceiling of
-    ``max_sigma_m``. This prevents long, textured floodplain sections from
-    dominating the positional goodness-of-fit for narrow channels.
+    The local window is ±10 fitted sigma about the fitted centre (``max_sigma_m``
+    and ``dx_eff`` are accepted but do not bound it in this version; an earlier
+    ±3 sigma window with a 2*dx_eff floor and a ``max_sigma_m`` ceiling is kept
+    in the comment below). This prevents long, textured floodplain sections from
+    dominating the positional goodness-of-fit while still containing the
+    channel's shoulders and the adjacent background.
     """
     x = np.asarray(x, dtype=float)
     y = np.asarray(y, dtype=float)
