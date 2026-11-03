@@ -232,6 +232,7 @@ def extract_transect_profiles(
     use_shared_memory=True,
     cache_path=None,
     resample="nearest",
+    raster_crs=None,
 ):
     """
     Extract NDWI (and optionally NDVI) profiles along transects.
@@ -279,6 +280,15 @@ def extract_transect_profiles(
         at 30 m sampling and driving the coverage of the reported 1-sigma from
         91% down to 30%.  A method whose output is a sub-pixel position should
         not sample its input at pixel resolution.
+
+    raster_crs : CRS-like or None
+        CRS of ``ds`` when it differs from ``transects.crs``.  Sample points are
+        placed at metric distances along the transects in their own CRS and then
+        transformed into ``raster_crs``, so the raster is sampled on its native
+        grid.  Prefer this to reprojecting the raster first: ``rio.reproject``
+        resamples with nearest neighbour by default, which re-quantises every
+        pixel onto the new grid and reintroduces the half-pixel positional
+        noise that bilinear sampling exists to remove.
 
     Returns
     -------
@@ -334,6 +344,12 @@ def extract_transect_profiles(
     transect_points = _precompute_transect_points(
         transects, x_arrays, transect_id_col
     )
+    if raster_crs is not None and transects.crs is not None:
+        from pyproj import CRS, Transformer
+        if CRS.from_user_input(raster_crs) != CRS.from_user_input(transects.crs):
+            tf = Transformer.from_crs(transects.crs, raster_crs, always_xy=True)
+            transect_points = {tid: tuple(np.asarray(a) for a in tf.transform(xs, ys))
+                               for tid, (xs, ys) in transect_points.items()}
 
     # -----------------------------------------------------
     # Build jobs

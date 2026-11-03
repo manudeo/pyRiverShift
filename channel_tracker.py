@@ -1176,6 +1176,18 @@ def compute_migration_rate(years, centre_m, centre_m_std=None,
                          an arbitrary uncertainty floor.
     min_high_fraction : minimum fraction of valid observations required.
 
+    Serial correlation
+    ------------------
+    Channel position has memory, so residuals about a linear trend are
+    positively autocorrelated and the ordinary t-test is anti-conservative.
+    The lag-1 autocorrelation ``phi`` of the weighted residuals is therefore
+    estimated per series and the effective sample size
+    ``n_eff = n (1 - phi) / (1 + phi)`` (Santer et al., 2000, JGR 105,
+    7337-7356) is used to inflate the standard error and reduce the degrees of
+    freedom.  Both the unadjusted (``p_value``) and adjusted
+    (``p_value_ar1``) results are returned; ``phi`` is floored at 0, so a
+    negatively correlated series is not given extra degrees of freedom.
+
     sigma_clip_lo, sigma_clip_hi
         Optional explicit bounds on the fitted 1-sigma positional uncertainty.
         The defaults are None: uncertainties are used as estimated from the
@@ -1206,6 +1218,10 @@ def compute_migration_rate(years, centre_m, centre_m_std=None,
         n_clipped_lo           : observations raised to the lower bound
         n_clipped_hi           : observations lowered to the upper bound
         n_pinned               : observations given the pinned uncertainty
+        lag1_phi               : lag-1 autocorrelation of weighted residuals
+        n_eff                  : effective sample size n(1-phi)/(1+phi)
+        rate_std_ar1           : standard error inflated for serial correlation
+        p_value_ar1            : two-sided p using rate_std_ar1, n_eff - 2 dof
     """
     years    = np.asarray(years,    dtype=float)
     centre_m = np.asarray(centre_m, dtype=float)
@@ -1217,16 +1233,19 @@ def compute_migration_rate(years, centre_m, centre_m_std=None,
                     net_displacement_ols_m=np.nan, span_yr=np.nan,
                     mk_tau=np.nan, mk_p_value=np.nan, mk_slope_m_yr=np.nan,
                     sigma_lo_used=np.nan, sigma_hi_used=np.nan,
-                    n_clipped_lo=0, n_clipped_hi=0, n_pinned=0)
+                    n_clipped_lo=0, n_clipped_hi=0, n_pinned=0,
+                    lag1_phi=np.nan, n_eff=np.nan, rate_std_ar1=np.nan,
+                    p_value_ar1=np.nan)
 
-    yr = years[valid]
-    cm = centre_m[valid]
+    order = np.argsort(years[valid], kind="stable")
+    yr = years[valid][order]
+    cm = centre_m[valid][order]
 
     std_min = std_max = np.nan
     n_clip_lo = n_clip_hi = n_pinned = 0
 
     if centre_m_std is not None:
-        std_ = np.array(centre_m_std, dtype=float)[valid]
+        std_ = np.array(centre_m_std, dtype=float)[valid][order]
         has_weight = np.isfinite(std_) & (std_ > 0)
         med_std = float(np.nanmedian(std_[has_weight])) if has_weight.any() else pixel_size
         n_pinned = int((~has_weight).sum())
@@ -1279,6 +1298,28 @@ def compute_migration_rate(years, centre_m, centre_m_std=None,
     tst = float(slope / se) if (se and se > 0) else np.nan
     pv  = float(2 * stats.t.sf(abs(tst), dof)) if np.isfinite(tst) else np.nan
 
+    # ── Serial-correlation adjustment (Santer et al., 2000) ──────────────────
+    resid_w = (cm - cm_pred) * np.sqrt(w)
+    phi = np.nan
+    if n >= 5:
+        r0, r1 = resid_w[:-1], resid_w[1:]
+        den = float(np.sum((resid_w - resid_w.mean()) ** 2))
+        if den > 0:
+            phi = float(np.sum((r0 - resid_w.mean()) * (r1 - resid_w.mean())) / den)
+            # Kendall (1954) first-order bias correction: the sample lag-1
+            # autocorrelation of a short series is biased low by ~(1+3 phi)/n.
+            phi = float(phi + (1.0 + 3.0 * phi) / n)
+    phi_use = float(np.clip(phi, 0.0, 0.99)) if np.isfinite(phi) else 0.0
+    n_eff = float(n * (1.0 - phi_use) / (1.0 + phi_use))
+    n_eff = float(np.clip(n_eff, 3.0, n))
+    dof_eff = n_eff - 2.0
+    if np.isfinite(se) and se > 0 and dof > 0:
+        se_ar1 = float(se * np.sqrt(dof / dof_eff))
+        t_ar1 = float(slope / se_ar1)
+        pv_ar1 = float(2 * stats.t.sf(abs(t_ar1), dof_eff))
+    else:
+        se_ar1 = pv_ar1 = np.nan
+
     # ── Mann-Kendall + Theil-Sen (non-parametric, no normality assumption) ────
     mk_tau, mk_p, mk_slope = np.nan, np.nan, np.nan
     if n >= 4:
@@ -1309,6 +1350,10 @@ def compute_migration_rate(years, centre_m, centre_m_std=None,
         n_clipped_lo           = n_clip_lo,
         n_clipped_hi           = n_clip_hi,
         n_pinned               = n_pinned,
+        lag1_phi               = phi,
+        n_eff                  = n_eff,
+        rate_std_ar1           = se_ar1,
+        p_value_ar1            = pv_ar1,
     )
 
 
@@ -1530,9 +1575,22 @@ def build_migration_table(fit_records_df,
                           physical_width_col="physical_width_m",
                           width_asymmetry_col="width_asymmetry_m",
                           clean_kwargs=None,
-                          include_width=False):
+                          include_width=False,
+                          clean=True,
+                          sigma_clip_lo=None,
+                          sigma_clip_hi=None,
+                          weighted=True):
     """
     Aggregate per-(transect, year) fit records into one row per transect.
+
+    ``clean=False`` skips step 1 and regresses ``centre_col`` directly. Use it
+    when the input has already been cleaned, e.g. the ``centre_m_clean`` column
+    returned by ``centre_cleaning.clean_position_series``; leaving it True on
+    such input applies the outlier screens a second time to an already
+    screened series.  ``sigma_clip_lo``/``sigma_clip_hi`` are forwarded to
+    ``compute_migration_rate`` (a callable receives the transect's finite
+    uncertainties and returns the bound).  ``weighted=False`` gives ordinary
+    unweighted least squares.
 
     Returns migration rate, width trend, and associated statistics.
     Column names are prefixed ``mig_`` for migration metrics.
@@ -1600,28 +1658,39 @@ def build_migration_table(fit_records_df,
         clean_kwargs = {}
 
     # Step 1: clean positions once across the full table
-    df_clean = clean_centre_series(
-        fit_records_df,
-        transect_id_col=transect_id_col,
-        year_col=year_col,
-        centre_col=centre_col,
-        flag_col=flag_col,
-        **clean_kwargs,
-    )
+    if clean:
+        df_clean = clean_centre_series(
+            fit_records_df,
+            transect_id_col=transect_id_col,
+            year_col=year_col,
+            centre_col=centre_col,
+            flag_col=flag_col,
+            **clean_kwargs,
+        )
+        reg_col = "centre_m_clean"
+    else:
+        df_clean = fit_records_df
+        reg_col = centre_col
 
     rows = []
     for tid, grp in df_clean.groupby(transect_id_col):
         grp  = grp.sort_values(year_col)
         yr   = grp[year_col].values
         # Use cleaned centre series for regression; NaN where outliers were detected
-        cm   = grp["centre_m_clean"].values
-        csd  = grp[centre_std_col].values if centre_std_col in grp.columns else None
+        cm   = grp[reg_col].values
+        csd  = (grp[centre_std_col].values
+                if (weighted and centre_std_col in grp.columns) else None)
         wid  = grp[width_col].values      if width_col      in grp.columns else None
         pwid = grp[physical_width_col].values if physical_width_col in grp.columns else None
         asym = grp[width_asymmetry_col].values if width_asymmetry_col in grp.columns else None
 
         # Step 2: pure regression on the cleaned series
-        mig = compute_migration_rate(yr, cm, csd)
+        lo, hi = sigma_clip_lo, sigma_clip_hi
+        if csd is not None and (callable(lo) or callable(hi)):
+            fin = csd[np.isfinite(cm) & np.isfinite(csd)]
+            lo = lo(fin) if callable(lo) else lo
+            hi = hi(fin) if callable(hi) else hi
+        mig = compute_migration_rate(yr, cm, csd, sigma_clip_lo=lo, sigma_clip_hi=hi)
 
         width_row = {}
         if include_width and wid is not None:

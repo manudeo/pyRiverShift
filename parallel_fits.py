@@ -113,7 +113,8 @@ def run_parallel_fits(
         Pass None (default) when NDVI is unavailable; canopy occlusion
         detection will be skipped for all observations.
     valley_zones : dict
-        {tid: {"centre_zone": (idx0, idx1), "xmin": m, "xmax": m}}
+        {tid: {"centre_zone": bool mask over x_arrays[tid], "xmin": m, "xmax": m}},
+        as returned by channel_tracker.compute_valley_zone.
     angle_map : dict
         {tid: transect_angle_deg} – precomputed transect orientations
     FIT_PARAMS : dict

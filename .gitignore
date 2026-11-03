@@ -43,3 +43,6 @@ Thumbs.db
 .vscode/
 .idea/
 *.code-workspace
+
+# Paper-revision workspace (manuscript, analyses, outputs) - not part of the package
+resubmission/

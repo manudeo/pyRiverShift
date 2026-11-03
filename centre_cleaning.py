@@ -152,10 +152,11 @@ def resolve_dominant_thread(
     two-Gaussian fit, with a MEDIAN separation between the two components of
     3-4.5 km, far beyond any plausible braid-thread spacing.
 
-    channel_tracker.fit_channel_position already applies a first, local
-    correction (dominant_far_apart_k, dominant_pin_frac; see its docstring):
-    a component whose sigma is pinned at max_sigma_m is demoted outright when
-    the pair is far apart, otherwise the higher-amplitude component wins. That
+    fit_channel_position selects by mass alone. This function first applies
+    a local, per-row correction (dominant_far_apart_k, dominant_pin_frac,
+    dominant_amp_margin): a component whose sigma is pinned at max_sigma_m is
+    demoted outright when the pair is far apart, otherwise the
+    higher-amplitude component wins. That
     local correction is necessary but not sufficient: on the same validation
     reach it corrected roughly half of the identifiable errors, leaving a
     residual set where the competing feature is close enough in size and
