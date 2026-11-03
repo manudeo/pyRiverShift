@@ -1774,58 +1774,50 @@ def filter_migration_table(
     r2_col="mig_r2",
     mk_p_col="mig_mk_p_value",
     mad_k=5.0,
-    min_r2=0.10,
-    max_mk_p=0.10,
+    min_r2=None,
+    max_mk_p=None,
 ):
     """
-    Apply two independent screens to the migration summary table produced by
-    ``build_migration_table`` and return a filtered copy.
+    Screen the migration summary table produced by ``build_migration_table``
+    and return a filtered copy.
 
-    Upstream outlier positions have already been removed by
-    ``clean_centre_series`` (called inside ``build_migration_table``), so this
-    function needs only to remove transects with unrealistic ensemble-level
-    rates (screen 1) and those with no detectable trend signal (screen 2).
-    The former OLS/Theil-Sen agreement screen is no longer needed because
-    position pre-cleaning prevents OLS from being inflated by outliers.
+    By default only a reach-scale rate cap is applied. Upstream outlier
+    positions have already been removed by ``clean_centre_series`` (called
+    inside ``build_migration_table``), so the cap targets the few transects
+    whose rate is implausible at the reach scale, typically where the tracked
+    position switches between the channel and other water.
 
     Screens
     -------
-    1. **MAD-based rate cap** — removes transects whose absolute OLS migration
-       rate is a statistical outlier at the reach scale.  Because
-       ``clean_centre_series`` has already removed per-observation position
-       outliers, most reach-scale rate anomalies reflect genuine rapid
-       migration; the default 5×MAD cap is intentionally generous.  Tighten
-       to 3–4 if isolated tracking errors are known to inflate rates at
-       specific transects despite per-observation cleaning.
-    2. **Minimum trend quality** (OR logic) — retains a transect when it shows
-       directional migration signal by *either* of two complementary measures:
-       **OLS R² > min_r2** (position tracks a linear trend through time) OR
-       **MK p < max_mk_p** (rank order of positions is unlikely to be random).
-       The OR is intentional: R² and MK are not redundant.  A transect with
-       noisy position scatter but a consistent direction of movement can yield
-       weak R² yet a significant MK p-value.  Requiring either signal alone
-       retains genuinely migrating reaches that AND logic would discard.
-       Transects failing both tests show no reliable directional trend.
+    1. **MAD-based rate cap** (always applied) -- removes transects whose
+       absolute OLS migration rate exceeds
+       ``median(|rate|) + mad_k x 1.4826 x MAD(|rate|)``. The default 5xMAD
+       cap is intentionally generous.
+    2. **Optional trend-strength screen** (off by default) -- when ``min_r2``
+       and/or ``max_mk_p`` are given, a transect is kept only if OLS R² >
+       ``min_r2`` OR MK p < ``max_mk_p``. This conditions the ensemble on the
+       presence of a trend and therefore removes stable transects, which are
+       a valid result (e.g. dryland rivers that rarely move). Do not use it
+       for reach-scale statistics of mobility; it is retained only for
+       backward compatibility.
 
     Parameters
     ----------
     df_summary  : pd.DataFrame
-        Output of ``build_migration_table``.  Must contain ``rate_col`` and
-        ``r2_col``; ``mk_p_col`` is used when present.
+        Output of ``build_migration_table``. Must contain ``rate_col``.
     rate_col    : str, default "mig_rate_m_yr"
         OLS migration rate column (m/yr).
     r2_col      : str, default "mig_r2"
-        OLS R² column.
+        OLS R² column (only used when ``min_r2`` is given).
     mk_p_col    : str, default "mig_mk_p_value"
-        Mann-Kendall two-sided p-value column. The MK component of screen 2
-        is skipped when this column is absent.
+        Mann-Kendall two-sided p-value column (only used when ``max_mk_p``
+        is given and the column is present).
     mad_k       : float, default 5.0
-        MAD multiplier for screen 1.
-        ``rate_cap = median(|rate|) + mad_k × 1.4826 × MAD(|rate|)``.
-    min_r2      : float, default 0.10
-        Minimum OLS R² to pass screen 2 via the OLS path.
-    max_mk_p    : float, default 0.10
-        Maximum MK p-value to pass screen 2 via the non-parametric path.
+        MAD multiplier for the rate cap.
+    min_r2      : float or None, default None
+        Optional minimum OLS R² for screen 2.
+    max_mk_p    : float or None, default None
+        Optional maximum MK p-value for screen 2.
 
     Returns
     -------
@@ -1836,18 +1828,23 @@ def filter_migration_table(
     """
     rates_abs = df_summary[rate_col].abs()
 
-    # ── Screen 1: MAD-based rate cap ─────────────────────────────────────────
+    # -- Screen 1: MAD-based rate cap -----------------------------------------
     med_rate  = float(rates_abs.median())
     mad_rate  = float((rates_abs - med_rate).abs().median())
     rate_cap  = med_rate + mad_k * 1.4826 * mad_rate
     mask_rate = rates_abs <= rate_cap
 
-    # ── Screen 2: Minimum trend quality ──────────────────────────────────────
-    mask_quality = df_summary[r2_col] > min_r2
-    if mk_p_col in df_summary.columns:
-        mask_quality = mask_quality | (df_summary[mk_p_col] < max_mk_p)
+    # -- Screen 2 (optional): trend strength ------------------------------------
+    if min_r2 is None and max_mk_p is None:
+        mask_quality = pd.Series(True, index=df_summary.index)
+    else:
+        mask_quality = pd.Series(False, index=df_summary.index)
+        if min_r2 is not None:
+            mask_quality |= df_summary[r2_col] > min_r2
+        if max_mk_p is not None and mk_p_col in df_summary.columns:
+            mask_quality |= df_summary[mk_p_col] < max_mk_p
 
-    # ── Combine ───────────────────────────────────────────────────────────────
+    # -- Combine ----------------------------------------------------------------
     robust_mask = mask_rate & mask_quality
     df_filtered = df_summary[robust_mask].copy()
 
@@ -1855,11 +1852,12 @@ def filter_migration_table(
     n_removed = int((~robust_mask).sum())
     print(f"filter_migration_table : {n_removed} transects removed  "
           f"({n_removed / max(n_total, 1) * 100:.1f}%)  "
-          f"→ {len(df_filtered)} retained")
-    print(f"  Rate cap ({mad_k}×MAD)     : {rate_cap:.1f} m/yr  "
+          f"-> {len(df_filtered)} retained")
+    print(f"  Rate cap ({mad_k}xMAD)     : {rate_cap:.1f} m/yr  "
           f"  removed: {int((~mask_rate).sum())}")
-    print(f"  Trend quality (R²/MK)    :   "
-          f"  removed: {int((~mask_quality).sum())}")
+    if not (min_r2 is None and max_mk_p is None):
+        print(f"  Trend strength (R2/MK)   :   "
+              f"  removed: {int((~mask_quality).sum())}")
 
     return df_filtered, robust_mask
 

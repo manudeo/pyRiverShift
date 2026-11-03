@@ -317,12 +317,7 @@ df_summary = build_migration_table(
     include_width=False,   # width no longer comes from df_fits; see Step 3.5
 )
 
-df_rob, mask = filter_migration_table(
-    df_summary,
-    mad_k=5.0,
-    min_r2=0.10,
-    max_mk_p=0.10,
-)
+df_rob, mask = filter_migration_table(df_summary, mad_k=5.0)
 ```
 
 `include_width=False` is the default and should stay that way: `df_fits` is position-only, so the legacy width columns it used to read (`width_m`, `physical_width_m`, `width_asymmetry_m`) are no longer meaningful there. Merge `df_width` (Step 3.5) onto `df_summary` by `transect_id` and `year` for the final, channel-frame width record.
@@ -330,7 +325,7 @@ df_rob, mask = filter_migration_table(
 The pipeline is explicit and auditable:
 1. **`clean_centre_series`** (called inside `build_migration_table`): per-transect position envelope and step-rate screens; adds `position_outlier`, `step_outlier`, `centre_m_clean` columns.
 2. **`compute_migration_rate`**: weighted OLS + MK/Theil-Sen on the cleaned series. Weights are `1 / centre_m_std²`, with a single **upper** bound (`sigma_clip_hi`, default `2 × the 95th-percentile observed sigma_pos`) to stop a diffuse fit acquiring a weight so small it effectively drops out of the regression. There is **no lower bound** by default (`sigma_clip_lo=None`); across weighting schemes from fully unbounded to unweighted OLS, per-transect rates were found to differ only slightly, and the covariance-derived weight is left to speak for itself.
-3. **`filter_migration_table`**: ensemble-level transect removal (outlier rate cap + minimum trend quality). This step conditions the retained set on the same quantity later tested for significance, so a "% significant" figure computed on the retained set is a *conditional* statement, not an unconditional one; report both if the distinction matters for your use.
+3. **`filter_migration_table`**: ensemble-level rate cap, removing the few transects whose |rate| is implausible at the reach scale (typically where the tracked position switches between the channel and other water). Transects without a detectable trend are kept: stability is a result. An optional trend-strength screen (`min_r2`, `max_mk_p`) is off by default, because it conditions the ensemble on trend and removes stable reaches.
 
 > **Consistency note:** if you call `clean_centre_series` explicitly (e.g. to inspect outlier flags before regression), pass the **same** `pos_mad_k` and `step_mad_k` to both calls. `build_migration_table` always runs `clean_centre_series` internally.
 
@@ -476,18 +471,13 @@ Ensemble-level transect filter applied after regression.
 ```python
 from channel_tracker import filter_migration_table
 
-df_rob, mask = filter_migration_table(
-    df_summary,
-    mad_k=5.0,
-    min_r2=0.10,
-    max_mk_p=0.10,
-)
+df_rob, mask = filter_migration_table(df_summary, mad_k=5.0)
 ```
 
 | Screen | Logic |
 |---|---|
 | MAD rate cap | Remove transects where absolute rate exceeds `median + mad_k × 1.4826 × MAD` |
-| Trend quality | Retain if `R² > min_r2` **OR** `MK p < max_mk_p` (conditions the retained set on trend strength; see Step 4) |
+| Trend strength (optional, off by default) | If `min_r2` and/or `max_mk_p` are given, retain only if `R² > min_r2` **OR** `MK p < max_mk_p`. This removes stable transects and conditions any significance figure on trend; not recommended for reach statistics |
 
 ---
 
