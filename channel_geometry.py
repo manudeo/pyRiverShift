@@ -22,8 +22,10 @@ Channel stage
     For each year, the HIGH-quality channel centres are ordered along the valley
     and connected into a year-specific channel centreline. A new transect is cut
     through each HIGH centre, perpendicular to the local channel direction. Width
-    measured on this frame is a true channel width, not an apparent width needing
-    a cos(phi) correction.
+    measured on this frame is taken across the channel, not obliquely, so it needs
+    no cos(phi) correction. It is still the width of the wet signal in the index:
+    where water grades into wet margins or vegetation the edges are gradual, so it
+    is not a bank-to-bank width.
 
 Author: Manudeo Singh
 """
@@ -146,8 +148,48 @@ def width_half_length(fwhm_m, k_halfwidth=3.0, pixel_size=30.0,
 # Valley stage
 # =====================================================================
 
-def approximate_centerline(polygon, resolution=100.0, window=5):
-    """Skeletonise a valley polygon in projected metres into a smooth centreline."""
+_OFFS8 = [(-1, -1), (-1, 0), (-1, 1), (0, -1), (0, 1), (1, -1), (1, 0), (1, 1)]
+
+
+def _skeleton_longest_path(rows, cols):
+    """Pixels of the longest path (graph diameter) through an 8-connected skeleton, in order."""
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import connected_components, dijkstra
+
+    n = len(rows)
+    idx = -np.ones((rows.max() + 3, cols.max() + 3), dtype=np.int64)
+    r, c = rows + 1, cols + 1
+    idx[r, c] = np.arange(n)
+    src, dst, w = [], [], []
+    for dr, dc in _OFFS8:
+        nb = idx[r + dr, c + dc]
+        ok = nb >= 0
+        src.append(np.nonzero(ok)[0]); dst.append(nb[ok]); w.append(np.full(ok.sum(), np.hypot(dr, dc)))
+    g = coo_matrix((np.concatenate(w), (np.concatenate(src), np.concatenate(dst))), shape=(n, n)).tocsr()
+    _, lab = connected_components(g, directed=False)
+    start = int(np.nonzero(lab == np.argmax(np.bincount(lab)))[0][0])      # largest component
+    d0 = dijkstra(g, indices=start, directed=False)
+    a = int(np.argmax(np.where(np.isfinite(d0), d0, -1)))
+    da, pred = dijkstra(g, indices=a, directed=False, return_predecessors=True)
+    b = int(np.argmax(np.where(np.isfinite(da), da, -1)))
+    path = [b]
+    while path[-1] != a and pred[path[-1]] >= 0:
+        path.append(int(pred[path[-1]]))
+    path = np.asarray(path[::-1])
+    return rows[path], cols[path]
+
+
+def approximate_centerline(polygon, resolution=100.0, window=5, order="path"):
+    """Skeletonise a valley polygon in projected metres into a smooth centreline.
+
+    order : "path" (default) follows the longest path through the skeleton, so it
+        works for a valley of any orientation or curvature; the moving average of
+        ``window`` points is padded at the ends, so the line keeps its full length.
+        "raster" is the original behaviour, which takes skeleton pixels in raster
+        (row) order and trims ``window`` - 1 points; it is correct only for a valley
+        running roughly north-south, and is kept to reproduce transects made with it
+        (the Zambezi transects of the letter).
+    """
     from rasterio import features
     from skimage.morphology import skeletonize
 
@@ -159,14 +201,24 @@ def approximate_centerline(polygon, resolution=100.0, window=5):
                               transform=transform, fill=0, dtype="uint8").astype(bool)
     skel = skeletonize(mask)
     ys, xs = np.nonzero(skel)
-    coords = [(x * resolution + minx, maxy - y * resolution) for x, y in zip(xs, ys)]
-    if len(coords) < 2:
+    if len(ys) < 2:
         raise ValueError("Skeleton too sparse; reduce resolution or check the polygon")
-    line = LineString(coords)
-    xa, ya = np.array(line.xy)
-    xs_ = np.convolve(xa, np.ones(window) / window, mode="valid")
-    ys_ = np.convolve(ya, np.ones(window) / window, mode="valid")
-    return LineString(zip(xs_, ys_))
+    if order == "raster":
+        line = LineString([(x * resolution + minx, maxy - y * resolution) for x, y in zip(xs, ys)])
+        xa, ya = np.array(line.xy)
+        xs_ = np.convolve(xa, np.ones(window) / window, mode="valid")
+        ys_ = np.convolve(ya, np.ones(window) / window, mode="valid")
+        return LineString(zip(xs_, ys_))
+    if order != "path":
+        raise ValueError("order must be 'path' or 'raster'")
+    pr, pc = _skeleton_longest_path(ys, xs)
+    xa, ya = pc * resolution + minx, maxy - pr * resolution
+    window = int(max(1, min(window, len(xa))))
+    if window > 1:
+        k = np.ones(window) / window; pad = window // 2
+        xa = np.convolve(np.pad(xa, (pad, window - 1 - pad), mode="edge"), k, mode="valid")
+        ya = np.convolve(np.pad(ya, (pad, window - 1 - pad), mode="edge"), k, mode="valid")
+    return LineString(zip(xa, ya))
 
 
 def _clip_longest(line, clip_poly):
@@ -209,18 +261,31 @@ def transects_from_axis(axis, spacing, half_length, clip_poly=None, eps=10.0,
 
 def generate_transects(polygon, spacing, half_length, clip_poly=None,
                        resolution=100.0, window=5, eps=10.0, crs=None,
-                       smooth=True, tolerance=100.0):
-    """Valley centreline plus its perpendicular transects, in one call."""
+                       smooth=True, tolerance=100.0, order="path", orient=None):
+    """Valley centreline plus its perpendicular transects, in one call.
+
+    orient : None keeps the direction the transects get from the axis (to its
+        left); "east" reverses all of them if they run westward on average, and
+        "north" if they run southward on average. Orientation sets the sign of
+        migration (positive = towards the transect's end), so it is applied to
+        the whole set at once and stays consistent along the valley.
+    """
     if clip_poly is None:
         clip_poly = polygon
-    axis = approximate_centerline(polygon, resolution=resolution, window=window)
+    axis = approximate_centerline(polygon, resolution=resolution, window=window, order=order)
     if smooth:
         axis = axis.simplify(tolerance=tolerance)
     axis = axis.intersection(clip_poly)
     if isinstance(axis, MultiLineString):
         axis = max(axis.geoms, key=lambda g: g.length)
-    return (transects_from_axis(axis, spacing, half_length, clip_poly, eps=eps, crs=crs),
-            gpd.GeoSeries([axis], crs=crs))
+    tr = transects_from_axis(axis, spacing, half_length, clip_poly, eps=eps, crs=crs)
+    if orient is not None and len(tr):
+        if orient not in ("east", "north"):
+            raise ValueError("orient must be None, 'east' or 'north'")
+        d = np.array([(g.coords[-1][0] - g.coords[0][0], g.coords[-1][1] - g.coords[0][1]) for g in tr.geometry])
+        if d[:, 0 if orient == "east" else 1].mean() < 0:
+            tr["geometry"] = [LineString(list(g.coords)[::-1]) for g in tr.geometry]
+    return tr, gpd.GeoSeries([axis], crs=crs)
 
 
 # =====================================================================
