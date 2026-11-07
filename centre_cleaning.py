@@ -506,8 +506,10 @@ def clean_centre_series(
         LOW observations are less reliable but provide more envelope stability
         on sparse time series.
     pos_mad_k       : float, default 3.0
-        Half-width of the position envelope in MAD units.  3.0 ≈ ±4.5σ for
-        Gaussian data; decrease to 2.5 for tighter rejection.  Transects
+        Half-width of the position envelope in units of the raw MAD (no
+        1.4826 factor), so 3.0 ≈ ±2σ for normally distributed scatter; for a
+        steady trend across a range R the MAD is R/4 and the envelope (±0.75R)
+        contains the whole series.  Decrease to 2.5 for tighter rejection.  Transects
         with fewer than ``pos_min_obs`` reference observations are skipped
         (no position screen applied).
     pos_min_obs     : int, default 5
