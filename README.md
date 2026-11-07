@@ -50,13 +50,29 @@ pyRiverShift/
 ├── transect_sampler.py      High-performance NDWI/NDVI profile extraction
 │                            (nearest-neighbour or bilinear raster sampling)
 ├── parallel_fits.py         Parallel drivers for both the position and width stages
+├── centre_cleaning.py       Pre-regression cleaning of each transect's position series
+├── ensemble_stats.py        Serial-correlation-adjusted trend test, FDR control,
+│                            decorrelation length and block bootstrap for reach statistics
 ├── sensitivity_real_data.py Parameter-sensitivity suite (SR1–SR10) on real imagery
 ├── channel_plots.py         Publication-grade figures for migration analysis
+├── demo/
+│   ├── pyrivershift_demo.ipynb      Step-by-step walk-through on a 15 km stretch of the
+│   │                                Zambezi, or on your own river from a valley polygon
+│   └── pyrivershift_workflow.ipynb  The full workflow on the 170 km Zambezi reach of the
+│                                    letter, ending with a table that checks its results
+│                                    against the numbers quoted in the letter
 ├── requirements.txt         Python dependencies
 └── README.md
 ```
 
-The demo notebook (`channel_migration_zambezi.ipynb`) can be consulted to see full features, including the width stage end to end.
+### Notebooks
+
+Both notebooks in `demo/` use only the PyRiverShift modules above and [wetlandmapper](https://github.com/manudeo/wetlandmapper), and are stored with their outputs, so they can be read without running them.
+
+- **`pyrivershift_demo.ipynb`** follows each step on a 15 km stretch of the upper Zambezi: valley polygon, transects, profiles, a single fit, all fits and their quality flags, thread resolution and cleaning, migration rates and width. Set `OWN_VALLEY` to a valley polygon of your own river to run the same steps there; the imagery is then fetched with wetlandmapper on Google Earth Engine.
+- **`pyrivershift_workflow.ipynb`** runs the full workflow of the GRSL letter on the 170 km reach: valley file (any vector format GeoPandas reads, including KMZ) → Earth Engine extent → wetlandmapper annual NDWI → transects → fits and flags → thread resolution and cleaning → rates with serial-correlation adjustment and FDR → spatial dependence → width → the channel through time and flood years → validation against a manual PlanetScope centreline → GeoPackage export → comparison with the numbers in the letter.
+
+To run them, place the `data/` folder of the Supplementary Material bundle (`PyRiverShift_SinghTooth_SI.zip`) at the repository root and start Jupyter from `demo/` (or from the root). The bundle also holds the scripts that reproduce every figure and number of the letter. The Earth Engine fetch runs only if the NetCDF file is missing; set `GEE_PROJECT` to your own project to use it.
 
 ---
 
