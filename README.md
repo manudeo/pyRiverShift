@@ -6,7 +6,7 @@ Manudeo Singh and Stephen Tooth, Department of Geography and Earth Sciences, Abe
 
 PyRiverShift measures how far, how fast and how reliably a river channel moves sideways, from a time series of satellite wetness index images. It fits a Gaussian to the wetness index (NDWI) along fixed transects across the valley and returns a sub-pixel channel position for every transect and year, each with its own uncertainty, without a water threshold. From these channel positions it computes migration rates with tests that allow for serial correlation, multiple testing and spatial dependence. It also measures the width of the wet signal.
 
-The method and its validation are described in Singh and Tooth, *IEEE Geoscience and Remote Sensing Letters* (submitted; see [Citation](#citation)).
+The method and its validation are described in Singh and Tooth, *IEEE Geoscience and Remote Sensing Letters*, 2026, [doi:10.1109/LGRS.2026.3764138](https://doi.org/10.1109/LGRS.2026.3764138) (see [Citation](#citation)).
 
 ---
 
@@ -299,7 +299,7 @@ sign = 1 if angle_diff < 180 else -1          # +1 where the transect's far end 
 
 If you use PyRiverShift, please cite:
 
-> M. Singh and S. Tooth, "PyRiverShift: A Gaussian Transect Decomposition Framework for Quantifying Sub-Pixel Lateral Channel Mobility," *IEEE Geoscience and Remote Sensing Letters*, submitted.
+> M. Singh and S. Tooth, "PyRiverShift: A Gaussian Transect Decomposition Framework for Quantifying Sub-Pixel Lateral Channel Mobility," *IEEE Geoscience and Remote Sensing Letters*, 2026, doi: 10.1109/LGRS.2026.3764138.
 
 and, for the satellite composites, [wetlandmapper](https://doi.org/10.5281/zenodo.18967176).
 
